@@ -243,17 +243,19 @@ rebar3 lfe ltest [OPTIONS]
 ```
 
 **Requirements:**
-- `ltest` in the test profile dependencies. The published `ltest` `0.14.0`
-  supports the default runner; the selector options described below are in the
-  current unreleased provider and library source candidates.
+- Add `ltest` to the test profile dependencies. The published `ltest` `0.14.0`
+  supports the default runner, but not module or function selectors.
+- The complete module/group options below require the current unreleased
+  provider and library source candidates.
 
 **Options:**
 - `--module NAME` or `-m NAME` - Select one or more discovered test modules
 - `--suite NAME` or `-s NAME` - Alias for `--module`
 - `--test-type TYPE` or `-T TYPE` - Select `unit`, `system`, `integration`, or
   `all`
-- `--test NAME` or `-t NAME` - Function selection is unsupported by ltest;
-  a supplied value returns an unsupported-selector error before tests run
+- `--test NAME` or `-t NAME` - Function selection is unsupported; the current
+  provider rejects it before tests run when paired with a selector-capable
+  library
 - `--verbose` - Detailed output
 
 Module names are the identities declared by discovered marker modules. Separate
@@ -265,8 +267,11 @@ selector.
 
 **Examples:**
 ```bash
-# Run all tests
-rebar3 lfe ltest
+# Run the default unit group
+rebar3 as test lfe ltest
+
+# Verbose output for the default unit group
+rebar3 as test lfe ltest --verbose
 
 # Select one module
 rebar3 as test lfe ltest --module calculator-tests
@@ -280,15 +285,16 @@ rebar3 as test lfe ltest --test-type all --module calculator-tests,support-tests
 # The suite spelling is an alias for module selection
 rebar3 as test lfe ltest --suite calculator-tests
 
-# Verbose output
-rebar3 lfe ltest --verbose
 ```
 
-This module and group selection contract is available only in the current
-unreleased provider and library source candidates. Published `rebar3_lfe`
-`0.5.8` has a legacy `--suite` option but no module option, and published
-`ltest` `0.14.0` does not implement the library module-selection API. The
-legacy `--suite` option does not provide the module-selection contract above.
+Published `rebar3_lfe` `0.5.8` has legacy `--suite` support but no
+`--module` / `-m` or `--test-type` / `-T`. Its `--suite` value can select a
+module when used with the current selector-capable library. Published `ltest`
+`0.14.0` does not implement the selector contract. With the current provider,
+any supplied module, suite, or function selector fails before EUnit when the
+library lacks the documented selector support; no-selector and test-type-only
+calls retain the library's existing behavior. Both current source candidates
+are required for the complete new `-m` / `-s` / `-T` command-line contract.
 
 ### release
 

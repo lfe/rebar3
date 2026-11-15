@@ -89,16 +89,31 @@ run_tests(State) ->
     %% Run ltest
     TestOpts = build_test_opts(Opts),
 
-    ?INFO("Running LFE tests...", []),
+    case needs_selector_support(TestOpts) andalso
+        not erlang:function_exported(ltest, 'normalize-selectors', 1) of
+        true ->
+            {error,
+             "ltest selection requires a selector-capable ltest library; "
+             "published ltest 0.14.0 does not support selectors"};
+        false ->
+            ?INFO("Running LFE tests...", []),
 
-    Result = ltest:run(TestOpts),
+            Result = ltest:run(TestOpts),
 
-    case Result of
-        ok ->
-            {ok, State};
-        {error, Reason} ->
-            {error, format_error(Reason)}
+            case Result of
+                ok ->
+                    {ok, State};
+                {error, Reason} ->
+                    {error, format_error(Reason)}
+            end
     end.
+
+-spec needs_selector_support(map()) -> boolean().
+needs_selector_support(Opts) ->
+    lists:any(
+        fun(Key) -> maps:get(Key, Opts, undefined) =/= undefined end,
+        [modules, module, suite, test]
+    ).
 
 -spec add_test_paths(rebar_state:t()) -> ok.
 add_test_paths(State) ->

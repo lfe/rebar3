@@ -167,10 +167,10 @@ supports the default runner:
 
 ```bash
 # Run the default unit group
-rebar3 lfe ltest
+rebar3 as test lfe ltest
 
 # Verbose output
-rebar3 lfe ltest --verbose
+rebar3 as test lfe ltest --verbose
 ```
 
 The current unreleased provider and library source candidates add module and
@@ -190,13 +190,19 @@ rebar3 as test lfe ltest --test-type all --module calculator-tests,support-tests
 `--suite` / `-s` is an alias for `--module` / `-m`; if both are supplied, they
 must identify the same set. Repeating a module, suite, or test-type option uses
 its last value. Without `--test-type`, ltest selects its default `unit` group.
-`--test` / `-t` does not select functions: ltest returns an unsupported-selector
-error before tests run. Use `--test-type` to choose a group.
+`--test` / `-t` does not select functions: with the selector-capable library,
+ltest returns an unsupported-selector error before tests run. Use
+`--test-type` to choose a group.
 
-The published `rebar3_lfe` `0.5.8` plugin has an older `--suite` option but no
-module selector, and published `ltest` `0.14.0` has no module-selection API.
-The module and group selection behavior above requires the current unreleased
-source candidates.
+Published `rebar3_lfe` `0.5.8` has legacy `--suite` support but no
+`--module` / `-m` or `--test-type` / `-T`. Its `--suite` value can select a
+module when paired with the current selector-capable library. Published
+`ltest` `0.14.0` does not implement the selector contract. With the current
+provider, supplying a module, suite, or function selector with a library that
+lacks the documented selector support returns an error before EUnit. Calls
+without selectors and calls with only a test type retain existing library
+behavior. The full
+new command-line contract requires both current unreleased source candidates.
 
 ### Releases
 
