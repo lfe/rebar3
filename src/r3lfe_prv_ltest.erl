@@ -29,10 +29,14 @@ init(State) ->
     Description = "Run LFE tests using ltest",
 
     Opts = [
+        {module, $m, "module", string,
+         "Test module(s) to run"},
         {suite, $s, "suite", string,
-         "Test suite to run"},
+         "Alias for --module"},
+        {'test-type', $T, "test-type", string,
+         "Test group: unit, system, integration, or all"},
         {test, $t, "test", string,
-         "Specific test to run"},
+         "Function selector (currently unsupported by ltest)"},
         {verbose, $v, "verbose", boolean,
          "Verbose output"},
         {listener, $l, "listener", atom,
@@ -62,7 +66,7 @@ do(State) ->
         {module, ltest} ->
             run_tests(State);
         {error, _} ->
-            {error, "ltest not found. Add {ltest, \"~> 0.13\"} to deps in rebar.config"}
+            {error, "ltest not found. Add ltest to deps in rebar.config"}
     end.
 
 -spec format_error(term()) -> iolist().
@@ -118,13 +122,7 @@ add_test_paths(State) ->
 
 -spec build_test_opts(proplists:proplist()) -> map().
 build_test_opts(Opts) ->
-    DefaultOpts = ltest:'default-opts'(),
-
-    %% Override with command line options
-    TestOpts = maps:merge(
-        DefaultOpts,
-        maps:from_list(Opts)
-    ),
+    TestOpts = translate_test_type(maps:from_list(Opts)),
 
     %% Map listener shorthand to actual listener module
     %% Users specify 'ltest' or 'eunit', we convert to 'ltest-listener' or 'eunit_surefire'
@@ -140,6 +138,17 @@ build_test_opts(Opts) ->
             TestOpts
     end.
 
+-spec translate_test_type(map()) -> map().
+translate_test_type(Opts) ->
+    case maps:find('test-type', Opts) of
+        {ok, "unit"} -> maps:put('test-type', unit, Opts);
+        {ok, "system"} -> maps:put('test-type', system, Opts);
+        {ok, "integration"} -> maps:put('test-type', integration, Opts);
+        {ok, "all"} -> maps:put('test-type', all, Opts);
+        {ok, _Unknown} -> Opts;
+        error -> Opts
+    end.
+
 -spec info(string()) -> iolist().
 info(Description) ->
     io_lib:format(
@@ -147,12 +156,13 @@ info(Description) ->
         "~n"
         "Runs LFE tests using the ltest framework.~n"
         "~n"
-        "Requires ltest as a dependency:~n"
-        "  {deps, [{ltest, \"~~> 0.13\"}]}.~n"
+        "Requires ltest as a dependency.~n"
         "~n"
         "Options:~n"
-        "  --suite SUITE    Run specific test suite~n"
-        "  --test TEST      Run specific test~n"
+        "  --module MODULE  Run one or more test modules~n"
+        "  --suite MODULE   Alias for --module~n"
+        "  --test-type TYPE Select unit, system, integration, or all~n"
+        "  --test TEST      Function selection is unsupported by ltest~n"
         "  --verbose        Enable verbose output~n",
         [Description]
     ).

@@ -21,3 +21,14 @@ templates, release/escript/run helpers, and the LFE formatter work under
   assistant-authored commit message includes these trailers:
   `Co-authored-by: Codex <noreply@openai.com>` and
   `Co-authored-by: Billo AI <ai-engineering@billo.systems>`.
+
+## Active source assignment
+
+The active Operator-authorized assignment is Project02 Arc01 Slice02 on
+`codex/ltest-project02-provider` in this task worktree. This explicit task
+branch overrides the standing release-branch default above. Preserve the
+existing provider instructions and follow the dispatched Slice02 prompt's
+exact file allowlist, validation and evidence requirements. The source owner
+checkout and other task worktrees are separate; do not edit them. No push,
+pull request, merge, tag, release, publication, workflow dispatch or issue
+mutation is authorized by this assignment.

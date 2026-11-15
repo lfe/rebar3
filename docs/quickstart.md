@@ -162,16 +162,41 @@ rebar3 lfe eval '(myapp:version)'
 
 ### Testing
 
-```bash
-# Run tests (requires ltest dependency)
-rebar3 lfe ltest
+Add `ltest` to the test profile dependencies. The published `ltest` `0.14.0`
+supports the default runner:
 
-# Run specific suite
-rebar3 lfe ltest --suite my-suite
+```bash
+# Run the default unit group
+rebar3 lfe ltest
 
 # Verbose output
 rebar3 lfe ltest --verbose
 ```
+
+The current unreleased provider and library source candidates add module and
+group selection:
+
+```bash
+# Select a test module
+rebar3 as test lfe ltest --module calculator-tests
+
+# Select multiple modules in the system group
+rebar3 as test lfe ltest --test-type system --module database-tests,api-tests
+
+# Run all groups for selected modules
+rebar3 as test lfe ltest --test-type all --module calculator-tests,support-tests
+```
+
+`--suite` / `-s` is an alias for `--module` / `-m`; if both are supplied, they
+must identify the same set. Repeating a module, suite, or test-type option uses
+its last value. Without `--test-type`, ltest selects its default `unit` group.
+`--test` / `-t` does not select functions: ltest returns an unsupported-selector
+error before tests run. Use `--test-type` to choose a group.
+
+The published `rebar3_lfe` `0.5.8` plugin has an older `--suite` option but no
+module selector, and published `ltest` `0.14.0` has no module-selection API.
+The module and group selection behavior above requires the current unreleased
+source candidates.
 
 ### Releases
 

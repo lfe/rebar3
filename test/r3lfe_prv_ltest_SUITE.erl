@@ -15,14 +15,20 @@
 %% Test cases
 -export([
     ltest_provider_registers/1,
+    ltest_provider_registers_selector_options/1,
     ltest_requires_ltest_dependency/1,
     build_test_opts_default/1,
     build_test_opts_with_listener/1,
     build_test_opts_eunit_listener/1,
     build_test_opts_unknown_listener/1,
+    build_test_opts_repeated_listener_uses_first/1,
     build_test_opts_with_suite/1,
     build_test_opts_with_test/1,
     build_test_opts_with_verbose/1,
+    build_test_opts_with_module_aliases/1,
+    build_test_opts_with_test_type/1,
+    build_test_opts_with_unknown_test_type/1,
+    build_test_opts_repeated_selectors/1,
     add_test_paths_adds_test_dir/1,
     add_test_paths_no_test_dir/1,
     add_test_paths_multiple_apps/1,
@@ -36,14 +42,20 @@
 all() ->
     [
         ltest_provider_registers,
+        ltest_provider_registers_selector_options,
         ltest_requires_ltest_dependency,
         build_test_opts_default,
         build_test_opts_with_listener,
         build_test_opts_eunit_listener,
         build_test_opts_unknown_listener,
+        build_test_opts_repeated_listener_uses_first,
         build_test_opts_with_suite,
         build_test_opts_with_test,
         build_test_opts_with_verbose,
+        build_test_opts_with_module_aliases,
+        build_test_opts_with_test_type,
+        build_test_opts_with_unknown_test_type,
+        build_test_opts_repeated_selectors,
         add_test_paths_adds_test_dir,
         add_test_paths_no_test_dir,
         add_test_paths_multiple_apps,
@@ -79,6 +91,31 @@ ltest_provider_registers(_Config) ->
     ?assert(length(Providers) > 0),
     ok.
 
+ltest_provider_registers_selector_options(_Config) ->
+    Opts = ltest_provider_opts(),
+    ?assert(lists:keymember(module, 1, Opts)),
+    ?assert(lists:keymember(suite, 1, Opts)),
+    ?assert(lists:keymember('test-type', 1, Opts)),
+    {ok, {Parsed, []}} = getopt:parse(
+        Opts,
+        ["-m", "sample", "-s", "sample", "-T", "system"]
+    ),
+    ?assertEqual(
+        [{module, "sample"}, {suite, "sample"}, {'test-type', "system"}],
+        Parsed
+    ),
+    ok.
+
+ltest_provider_opts() ->
+    State = rebar_state:new(),
+    {ok, State1} = r3lfe_prv_ltest:init(State),
+    Provider = providers:get_provider(
+        ltest,
+        rebar_state:providers(State1),
+        lfe
+    ),
+    providers:opts(Provider).
+
 ltest_requires_ltest_dependency(_Config) ->
     %% Test that running without ltest shows error
 
@@ -105,97 +142,96 @@ ltest_requires_ltest_dependency(_Config) ->
     ok.
 
 build_test_opts_default(_Config) ->
-    %% Test build_test_opts with default options
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            %% Should contain default options from ltest
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(#{}, r3lfe_prv_ltest:build_test_opts([])).
 
 build_test_opts_with_listener(_Config) ->
-    %% Test build_test_opts with ltest listener
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{listener, ltest}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            %% Should have test-listener set to ltest-listener
-            ?assertEqual('ltest-listener', maps:get('test-listener', Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(
+        #{listener => ltest, 'test-listener' => 'ltest-listener'},
+        r3lfe_prv_ltest:build_test_opts([{listener, ltest}])
+    ).
 
 build_test_opts_eunit_listener(_Config) ->
-    %% Test build_test_opts with eunit listener
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{listener, eunit}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            %% Should have test-listener set to eunit_surefire
-            ?assertEqual(eunit_surefire, maps:get('test-listener', Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(
+        #{listener => eunit, 'test-listener' => eunit_surefire},
+        r3lfe_prv_ltest:build_test_opts([{listener, eunit}])
+    ).
 
 build_test_opts_unknown_listener(_Config) ->
-    %% Test build_test_opts with unknown listener type
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{listener, unknown_listener}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            %% Should still return a map and use default
-            ?assert(is_map(Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(
+        #{listener => unknown_listener},
+        r3lfe_prv_ltest:build_test_opts([{listener, unknown_listener}])
+    ).
+
+build_test_opts_repeated_listener_uses_first(_Config) ->
+    ?assertEqual(
+        #{listener => eunit, 'test-listener' => 'ltest-listener'},
+        r3lfe_prv_ltest:build_test_opts([
+            {listener, ltest},
+            {listener, eunit}
+        ])
+    ).
 
 build_test_opts_with_suite(_Config) ->
-    %% Test build_test_opts with suite option
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{suite, "my_test_suite"}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            ?assertEqual("my_test_suite", maps:get(suite, Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(
+        #{suite => "my_test_suite"},
+        r3lfe_prv_ltest:build_test_opts([{suite, "my_test_suite"}])
+    ).
 
 build_test_opts_with_test(_Config) ->
-    %% Test build_test_opts with specific test option
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{test, "my_specific_test"}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            ?assertEqual("my_specific_test", maps:get(test, Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(
+        #{test => "my_specific_test"},
+        r3lfe_prv_ltest:build_test_opts([{test, "my_specific_test"}])
+    ).
 
 build_test_opts_with_verbose(_Config) ->
-    %% Test build_test_opts with verbose option
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{verbose, true}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            ?assertEqual(true, maps:get(verbose, Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(
+        #{verbose => true},
+        r3lfe_prv_ltest:build_test_opts([{verbose, true}])
+    ).
+
+build_test_opts_with_module_aliases(_Config) ->
+    ?assertEqual(
+        #{module => "alpha,beta", suite => "beta,alpha"},
+        r3lfe_prv_ltest:build_test_opts([
+            {module, "alpha,beta"},
+            {suite, "beta,alpha"}
+        ])
+    ).
+
+build_test_opts_with_test_type(_Config) ->
+    ?assertEqual(
+        [
+            {"unit", unit},
+            {"system", system},
+            {"integration", integration},
+            {"all", all}
+        ],
+        [
+            {Value, maps:get('test-type', r3lfe_prv_ltest:build_test_opts([
+                {'test-type', Value}
+            ]))}
+         || Value <- ["unit", "system", "integration", "all"]
+        ]
+    ).
+
+build_test_opts_with_unknown_test_type(_Config) ->
+    ?assertEqual(
+        #{'test-type' => "ALL"},
+        r3lfe_prv_ltest:build_test_opts([{'test-type', "ALL"}])
+    ).
+
+build_test_opts_repeated_selectors(_Config) ->
+    ?assertEqual(
+        #{module => "last", suite => "last-suite", 'test-type' => all},
+        r3lfe_prv_ltest:build_test_opts([
+            {module, "first"},
+            {module, "last"},
+            {suite, "first-suite"},
+            {suite, "last-suite"},
+            {'test-type', "unit"},
+            {'test-type', "all"}
+        ])
+    ).
 
 add_test_paths_adds_test_dir(Config) ->
     TestDir = ?config(test_dir, Config),

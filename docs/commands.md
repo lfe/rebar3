@@ -243,24 +243,52 @@ rebar3 lfe ltest [OPTIONS]
 ```
 
 **Requirements:**
-- `{ltest, "~> 0.13"}` in deps
+- `ltest` in the test profile dependencies. The published `ltest` `0.14.0`
+  supports the default runner; the selector options described below are in the
+  current unreleased provider and library source candidates.
 
 **Options:**
-- `--suite NAME` - Specific test suite
-- `--test NAME` - Specific test
+- `--module NAME` or `-m NAME` - Select one or more discovered test modules
+- `--suite NAME` or `-s NAME` - Alias for `--module`
+- `--test-type TYPE` or `-T TYPE` - Select `unit`, `system`, `integration`, or
+  `all`
+- `--test NAME` or `-t NAME` - Function selection is unsupported by ltest;
+  a supplied value returns an unsupported-selector error before tests run
 - `--verbose` - Detailed output
+
+Module names are the identities declared by discovered marker modules. Separate
+multiple names with commas. If both `--module` and `--suite` are supplied, they
+must select the same normalized set. Repeating the same module, suite, or test
+type option uses its last value. With no test type, ltest uses its default
+`unit` group. Use `--test-type` to run a group; `-t all` is not a group
+selector.
 
 **Examples:**
 ```bash
 # Run all tests
 rebar3 lfe ltest
 
-# Run specific suite
-rebar3 lfe ltest --suite integration
+# Select one module
+rebar3 as test lfe ltest --module calculator-tests
+
+# Select several modules in one group
+rebar3 as test lfe ltest --test-type system --module database-tests,api-tests
+
+# Run all three groups, restricted to the named modules
+rebar3 as test lfe ltest --test-type all --module calculator-tests,support-tests
+
+# The suite spelling is an alias for module selection
+rebar3 as test lfe ltest --suite calculator-tests
 
 # Verbose output
 rebar3 lfe ltest --verbose
 ```
+
+This module and group selection contract is available only in the current
+unreleased provider and library source candidates. Published `rebar3_lfe`
+`0.5.8` has a legacy `--suite` option but no module option, and published
+`ltest` `0.14.0` does not implement the library module-selection API. The
+legacy `--suite` option does not provide the module-selection contract above.
 
 ### release
 
