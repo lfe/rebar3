@@ -21,3 +21,7 @@ templates, release/escript/run helpers, and the LFE formatter work under
   assistant-authored commit message includes these trailers:
   `Co-authored-by: Codex <noreply@openai.com>` and
   `Co-authored-by: Billo AI <ai-engineering@billo.systems>`.
+
+## Planning and historical records
+
+Planning lives on orphan branch `planning`, worktree `<repository-root>/.worktrees/planning`, under `project01-header-dependencies/` and `project02-rewrite/`. From this release worktree, the planning worktree is the sibling `../planning/`. Historical design records moved there; `migration-map.tsv` maps their original paths. Original content and embedded references are retained, and missing historical ledgers/reviews are not fabricated. Future slice supporting artifacts default to the owning slice’s `artifacts/` directory.
