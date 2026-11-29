@@ -132,6 +132,16 @@ compile_app(AppInfo, State) ->
         _ ->
             ?DEBUG("Found ~p LFE files in ~s", [length(AllFilesWithSrcDirs), AppName]),
 
+            %% Validate the complete path-derived mapping before selecting a
+            %% compilation path. Flat-only projects can also contain identity
+            %% collisions across configured source directories.
+            case r3lfe_package:prepare_packages(AllFilesWithSrcDirs) of
+                {ok, _PackageInfos} ->
+                    ok;
+                {error, Reason} ->
+                    throw({error, {package_error, Reason}})
+            end,
+
             %% Check if we have any nested files (packages)
             HasPackages = lists:any(
                 fun({File, SrcDir}) ->
@@ -174,13 +184,7 @@ compile_with_rebar3(AppInfo) ->
 -spec compile_with_packages([{file:filename(), file:filename()}],
                            rebar_app_info:t(), rebar_state:t()) -> ok.
 compile_with_packages(AllFilesWithSrcDirs, AppInfo, State) ->
-    %% Validate the complete path-derived mapping before compiling any source.
-    case r3lfe_package:prepare_packages(AllFilesWithSrcDirs) of
-        {ok, _PackageInfos} ->
-            compile_files(AllFilesWithSrcDirs, AppInfo, State);
-        {error, Reason} ->
-            throw({error, {package_error, Reason}})
-    end.
+    compile_files(AllFilesWithSrcDirs, AppInfo, State).
 
 -spec compile_files([{file:filename(), file:filename()}],
                     rebar_app_info:t(), rebar_state:t()) -> ok.
@@ -193,12 +197,14 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
 
     %% Separate first files from rest
     {First, Rest} = lists:partition(
-        fun({File, _SrcDir}) ->
-            %% Check if base name matches any first file
-            BaseName = filename:basename(File),
+        fun({File, SrcDir}) ->
+            %% Configured names use the logical package filename (for example,
+            %% macro.priority.lfe), while compilation keeps the original path.
+            LogicalName = r3lfe_package:calculate_module_name(File, SrcDir)
+                ++ ?LFE_SRC_EXTENSION,
             lists:any(
                 fun(FirstFile) ->
-                    filename:basename(FirstFile) =:= BaseName
+                    filename:basename(FirstFile) =:= LogicalName
                 end,
                 FirstFiles
             )

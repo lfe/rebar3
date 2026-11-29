@@ -93,6 +93,7 @@ cat > "$MIXED/src/my/nested.lfe" <<'LFE'
 LFE
 cp "$MIXED/src/flat@ok.lfe" "$E2E_TMP/flat.orig"
 cp "$MIXED/src/my/nested.lfe" "$E2E_TMP/nested.orig"
+cp "$MIXED/src/my/local.lfe" "$E2E_TMP/local.orig"
 
 cd "$MIXED"
 MIXED_REAL="$(pwd -P)"
@@ -121,6 +122,7 @@ grep -q "values='flat-ok',82" "$E2E_TMP/runtime.log" || fail "included source di
 grep -Fq "$MIXED_REAL/src/my/nested.lfe" "$E2E_TMP/runtime.log" || fail "FILE/compile metadata lost the original source path"
 cmp "$E2E_TMP/flat.orig" "$MIXED/src/flat@ok.lfe" || fail "flat source bytes changed"
 cmp "$E2E_TMP/nested.orig" "$MIXED/src/my/nested.lfe" || fail "nested source bytes changed"
+cmp "$E2E_TMP/local.orig" "$MIXED/src/my/local.lfe" || fail "local header bytes changed after successful compile"
 [ ! -e "$MIXED/src/my.nested.lfe" ] || fail "flattened package copy was created"
 pass "flat@ok, relative include, dependency include-lib, FILE, BEAM metadata, and source bytes"
 
@@ -153,7 +155,11 @@ cp "$MIXED/src/my/nested.lfe" "$E2E_TMP/nested.valid"
 cat >> "$MIXED/src/my/nested.lfe" <<'LFE'
 (defun broken () (missing-call
 LFE
+cp "$MIXED/src/my/nested.lfe" "$E2E_TMP/nested.malformed"
 run_reject lfe compile
+cmp "$E2E_TMP/nested.malformed" "$MIXED/src/my/nested.lfe" || fail "malformed nested source bytes changed after compile failure"
+cmp "$E2E_TMP/local.orig" "$MIXED/src/my/local.lfe" || fail "local header bytes changed after compile failure"
+pass "malformed nested source and local header bytes survive compiler failure"
 LINE="$(wc -l < "$MIXED/src/my/nested.lfe" | tr -d ' ')"
 grep -Fq "$MIXED_REAL/src/my/nested.lfe" "$E2E_TMP/output.log" || fail "compile error omitted original source path"
 grep -Fq "[{$LINE,lfe_parse," "$E2E_TMP/output.log" || fail "compile error omitted original source line"
@@ -161,6 +167,37 @@ grep -Fq "[{$LINE,lfe_parse," "$E2E_TMP/output.log" || fail "compile error omitt
 cmp "$E2E_TMP/flat.orig" "$MIXED/src/flat@ok.lfe" || fail "flat source changed on compile failure"
 cp "$E2E_TMP/nested.valid" "$MIXED/src/my/nested.lfe"
 pass "compile failure reports original path/line and preserves source bytes"
+
+# Logical package filenames remain eligible for configured first-file
+# priority even though the provider compiles the original nested path.
+PRIORITY="$E2E_TMP/priority"
+setup_consumer "$PRIORITY" package_priority
+mkdir -p "$PRIORITY/src" "$PRIORITY/z-bootstrap/macro"
+cat >> "$PRIORITY/rebar.config" <<'REBAR'
+{src_dirs, ["src", "z-bootstrap"]}.
+{lfe_first_files, ["macro.priority.lfe"]}.
+REBAR
+cat > "$PRIORITY/src/ordinary.lfe" <<'LFE'
+(defmodule ordinary (export (value 0)))
+(defun value () 'ordinary)
+LFE
+cat > "$PRIORITY/z-bootstrap/macro/priority.lfe" <<'LFE'
+(defmodule macro.priority (export (value 0)))
+(defun value () 'priority)
+LFE
+cp "$PRIORITY/src/ordinary.lfe" "$E2E_TMP/priority-ordinary.orig"
+cp "$PRIORITY/z-bootstrap/macro/priority.lfe" "$E2E_TMP/priority-nested.orig"
+cd "$PRIORITY"
+run_ok compile
+run_ok lfe compile
+FIRST_COMPILE="$(grep -E 'Compiling .*\.lfe' "$E2E_TMP/output.log" | head -n 1)"
+[ "$FIRST_COMPILE" = '===> Compiling z-bootstrap/macro/priority.lfe' ] ||
+    fail "configured logical first file was not compiled first: $FIRST_COMPILE"
+cmp "$E2E_TMP/priority-ordinary.orig" "$PRIORITY/src/ordinary.lfe" || fail "ordinary source bytes changed"
+cmp "$E2E_TMP/priority-nested.orig" "$PRIORITY/z-bootstrap/macro/priority.lfe" || fail "prioritized nested source bytes changed"
+[ -f "$PRIORITY/_build/default/lib/package_priority/ebin/macro.priority.beam" ] ||
+    fail "prioritized nested module beam missing"
+pass "configured logical first-file priority compiles the original nested path first"
 
 # Real compile hook rejection for an identity collision across configured roots.
 COLLISION="$E2E_TMP/collision"
@@ -191,3 +228,34 @@ if find "$COLLISION/_build/default/lib/package_collision/ebin" -name '*.beam' -p
     fail "collision reached LFE beam output"
 fi
 pass "real rebar3 compile hook rejects cross-root collision before LFE beam output"
+
+# An all-flat app can still map distinct source paths to the same logical
+# module identity; preflight must run before selecting native compilation.
+FLAT_COLLISION="$E2E_TMP/flat-collision"
+setup_consumer "$FLAT_COLLISION" package_flat_collision
+mkdir -p "$FLAT_COLLISION/src" "$FLAT_COLLISION/extra"
+cat >> "$FLAT_COLLISION/rebar.config" <<'REBAR'
+{src_dirs, ["src", "extra"]}.
+REBAR
+cat > "$FLAT_COLLISION/src/my.pkg.lfe" <<'LFE'
+(defmodule my.pkg (export (value 0)))
+(defun value () 'first-flat)
+LFE
+cat > "$FLAT_COLLISION/extra/my.pkg.lfe" <<'LFE'
+(defmodule my.pkg (export (value 0)))
+(defun value () 'second-flat)
+LFE
+cp "$FLAT_COLLISION/src/my.pkg.lfe" "$E2E_TMP/flat-collision-src.orig"
+cp "$FLAT_COLLISION/extra/my.pkg.lfe" "$E2E_TMP/flat-collision-extra.orig"
+cd "$FLAT_COLLISION"
+FLAT_COLLISION_REAL="$(pwd -P)"
+run_reject compile
+grep -Fq 'module_collision' "$E2E_TMP/output.log" || fail "all-flat collision error omitted the error tag"
+grep -Fq "$FLAT_COLLISION_REAL/src/my.pkg.lfe" "$E2E_TMP/output.log" || fail "all-flat collision omitted src path"
+grep -Fq "$FLAT_COLLISION_REAL/extra/my.pkg.lfe" "$E2E_TMP/output.log" || fail "all-flat collision omitted extra path"
+cmp "$E2E_TMP/flat-collision-src.orig" "$FLAT_COLLISION/src/my.pkg.lfe" || fail "all-flat src bytes changed"
+cmp "$E2E_TMP/flat-collision-extra.orig" "$FLAT_COLLISION/extra/my.pkg.lfe" || fail "all-flat extra bytes changed"
+if find "$FLAT_COLLISION/_build/default/lib/package_flat_collision/ebin" -name '*.beam' -print -quit 2>/dev/null | grep -q .; then
+    fail "all-flat collision reached LFE beam output"
+fi
+pass "real compile hook rejects all-flat cross-root collision before LFE output"
