@@ -75,11 +75,10 @@ prop_package_cleanup_always_succeeds() ->
 
 package_info() ->
     ?LET(
-        {SourceFile, TempFile, ModuleName},
-        {filepath(), filepath(), module_name()},
+        {SourceFile, ModuleName},
+        {filepath(), module_name()},
         #{
             source_file => SourceFile,
-            temp_file => TempFile,
             module_name => ModuleName,
             source_dir => "/tmp/test/src"
         }

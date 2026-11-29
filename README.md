@@ -15,7 +15,7 @@
 * **🚀 Fast**: Incremental compilation is 10-30x faster than full rebuilds
 * **🎯 Correct**: Header changes automatically trigger recompilation
 * **🛡️ Reliable**: >90% test coverage, tested on Erlang/OTP 27-29
-* **📦 Powerful**: Nested module packages with proper cleanup
+* **📦 Safe**: Nested and flat modules compile from original source files
 * **💬 Clear**: Professional error messages that help you fix issues
 * **🔧 Modern**: Uses rebar3's latest compiler infrastructure
 
@@ -89,6 +89,12 @@ src/
     └── utils/
         └── helpers.lfe → myapp.utils.helpers module
 ```
+
+Nested files compile directly from their original paths, preserving relative
+includes and source locations. The compiler rejects distinct files whose
+path-derived module names collide (for example, `src/my.pkg.lfe` and
+`src/my/pkg.lfe`) before compiling; package preparation creates no source
+copies.
 
 ### 🎨 Great Errors
 

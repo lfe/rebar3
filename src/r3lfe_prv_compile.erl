@@ -170,45 +170,23 @@ compile_with_rebar3(AppInfo) ->
             throw({error, compilation_failed})
     end.
 
-%% @doc Compile with package transformation (manual flow)
+%% @doc Compile a mixed flat/nested project through the manual package flow.
 -spec compile_with_packages([{file:filename(), file:filename()}],
                            rebar_app_info:t(), rebar_state:t()) -> ok.
 compile_with_packages(AllFilesWithSrcDirs, AppInfo, State) ->
-    %% Prepare package files
-    ?DEBUG("Preparing packages", []),
+    %% Validate the complete path-derived mapping before compiling any source.
     case r3lfe_package:prepare_packages(AllFilesWithSrcDirs) of
-        {ok, PackageInfos} ->
-            try
-                compile_files(AllFilesWithSrcDirs, PackageInfos, AppInfo, State)
-            after
-                %% Always cleanup packages
-                r3lfe_package:cleanup_packages(PackageInfos)
-            end;
+        {ok, _PackageInfos} ->
+            compile_files(AllFilesWithSrcDirs, AppInfo, State);
         {error, Reason} ->
             throw({error, {package_error, Reason}})
     end.
 
--spec compile_files([{file:filename(), file:filename()}], [map()],
+-spec compile_files([{file:filename(), file:filename()}],
                     rebar_app_info:t(), rebar_state:t()) -> ok.
-compile_files(AllFilesWithSrcDirs, PackageInfos, AppInfo, State) ->
-    %% Build a map of source -> temp for packages
-    PackageMap = maps:from_list([
-        {maps:get(source_file, Info), maps:get(temp_file, Info)}
-        || Info <- PackageInfos
-    ]),
-
-    %% Determine which files to compile
-    %% For package files, compile the temp file instead
-    %% Keep the source directory associated with each file
-    FilesToCompile = lists:map(
-        fun({File, SrcDir}) ->
-            case maps:get(File, PackageMap, undefined) of
-                undefined -> {File, SrcDir};  % Not a package, use original
-                TempFile -> {TempFile, SrcDir}  % Package, use temp
-            end
-        end,
-        AllFilesWithSrcDirs
-    ),
+compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
+    %% Compile originals so source locations and relative includes stay intact.
+    FilesToCompile = AllFilesWithSrcDirs,
 
     %% Get first files
     FirstFiles = r3lfe_config:get_first_files(AppInfo),

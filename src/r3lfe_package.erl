@@ -19,8 +19,7 @@
 -include("r3lfe.hrl").
 
 -type package_info() :: #{
-    source_file := file:filename(),      % Original nested file
-    temp_file := file:filename(),        % Temporary flattened file
+    source_file := file:filename(),      % Original source file
     module_name := string(),             % Calculated module name
     source_dir := file:filename()        % Base source directory
 }.
@@ -44,54 +43,28 @@ discover_files(SourceDir) ->
 
 %% @doc Prepare package files for compilation
 %% Accepts list of {File, SourceDir} tuples
-%% Creates temporary flattened copies of nested files
-%% Returns list of package_info() records for cleanup
+%% Validates the complete path-derived mapping without changing files.
+%% Returns metadata for nested files used by the manual compile path.
 -spec prepare_packages([{file:filename(), file:filename()}]) -> 
     {ok, [package_info()]} | {error, term()}.
 prepare_packages(FilesWithSrcDirs) ->
-    ?DEBUG("Starting package preparation for ~p files", [length(FilesWithSrcDirs)]),
-    
-    %% Separate nested files from already-flat files
-    {NestedFiles, _FlatFiles} = lists:partition(
-        fun({File, SourceDir}) ->
-            is_nested_file(File, SourceDir)
-        end,
-        FilesWithSrcDirs
-    ),
-
-    ?DEBUG("Found ~p nested files, ~p flat files", 
-           [length(NestedFiles), length(_FlatFiles)]),
-    
-    case NestedFiles of
-        [] ->
-            %% No packages to prepare
-            ?DEBUG("No nested files to prepare", []),
-            {ok, []};
-        _ ->
-            %% Create transformations
-            ?DEBUG("Preparing ~p package files", [length(NestedFiles)]),
-            prepare_package_files(NestedFiles)
+    ?DEBUG("Preflighting ~p LFE source files", [length(FilesWithSrcDirs)]),
+    UniqueFiles = lists:usort(FilesWithSrcDirs),
+    case preflight_packages(UniqueFiles, #{}) of
+        {ok, _Modules} ->
+            NestedFiles = [
+                {File, SourceDir}
+                || {File, SourceDir} <- UniqueFiles,
+                   is_nested_file(File, SourceDir)
+            ],
+            {ok, [package_info(File, SourceDir) ||
+                     {File, SourceDir} <- NestedFiles]};
+        {error, _} = Error -> Error
     end.
 
-%% @doc Clean up temporary package files
+%% @doc Compatibility cleanup boundary. Package metadata never owns files.
 -spec cleanup_packages([package_info()]) -> ok.
-cleanup_packages(PackageInfos) ->
-    lists:foreach(
-        fun(#{temp_file := TempFile}) ->
-            case file:delete(TempFile) of
-                ok ->
-                    ?DEBUG("Cleaned up temporary file: ~s", [TempFile]),
-                    ok;
-                {error, enoent} ->
-                    %% Already deleted, ignore
-                    ok;
-                {error, Reason} ->
-                    ?WARN("Failed to delete temporary file ~s: ~p",
-                          [TempFile, Reason])
-            end
-        end,
-        PackageInfos
-    ),
+cleanup_packages(_PackageInfos) ->
     ok.
 
 %% @doc Check if a file is a package file (nested in subdirectory)
@@ -170,89 +143,59 @@ discover_files_recursive(CurrentDir, _BaseDir, Visited) ->
     end.
 
 %%====================================================================
-%% Internal functions - Package Preparation
+%% Internal functions - Package preflight
 %%====================================================================
 
-%% @doc Prepare nested package files
--spec prepare_package_files([{file:filename(), file:filename()}]) ->
-    {ok, [package_info()]} | {error, term()}.
-prepare_package_files(NestedFiles) ->
-    Results = lists:map(
-        fun({SourceFile, SourceDir}) ->
-            prepare_single_package(SourceFile, SourceDir)
-        end,
-        NestedFiles
-    ),
-
-    %% Check if any failed
-    case lists:filter(fun(R) -> element(1, R) =:= error end, Results) of
-        [] ->
-            %% All succeeded
-            PackageInfos = [Info || {ok, Info} <- Results],
-            {ok, PackageInfos};
-        Errors ->
-            %% Some failed, clean up any successful ones
-            SuccessfulInfos = [Info || {ok, Info} <- Results],
-            cleanup_packages(SuccessfulInfos),
-            {error, {package_preparation_failed, Errors}}
-    end.
-
-%% @doc Prepare a single package file
--spec prepare_single_package(file:filename(), file:filename()) ->
-    {ok, package_info()} | {error, term()}.
-prepare_single_package(SourceFile, SourceDir) ->
+-spec preflight_packages([{file:filename(), file:filename()}], map()) ->
+    {ok, map()} | {error, term()}.
+preflight_packages([], Modules) ->
+    {ok, Modules};
+preflight_packages([{SourceFile, SourceDir} | Rest], Modules) ->
     ModuleName = calculate_module_name(SourceFile, SourceDir),
-
-    %% Validate module name
-    case validate_module_name(ModuleName) of
+    NameValidation = case is_nested_file(SourceFile, SourceDir) of
+        true -> validate_module_name(ModuleName);
+        false -> ok
+    end,
+    case NameValidation of
         ok ->
-            %% Create temporary file in source directory
-            TempFile = filename:join(SourceDir, ModuleName ++ ?LFE_SRC_EXTENSION),
-
-            case copy_file_safe(SourceFile, TempFile) of
+            case source_readable(SourceFile) of
                 ok ->
-                    Info = #{
-                        source_file => SourceFile,
-                        temp_file => TempFile,
-                        module_name => ModuleName,
-                        source_dir => SourceDir
-                    },
-
-                    ?DEBUG("Prepared package: ~s -> ~s", [SourceFile, TempFile]),
-                    {ok, Info};
-
+                    SourceIdentity = filename:absname(SourceFile),
+                    case maps:find(ModuleName, Modules) of
+                        {ok, SourceIdentity} ->
+                            preflight_packages(Rest, Modules);
+                        {ok, OtherSource} ->
+                            {error, {module_collision, ModuleName,
+                                     OtherSource, SourceIdentity}};
+                        error ->
+                            preflight_packages(Rest,
+                                               maps:put(ModuleName,
+                                                        SourceIdentity,
+                                                        Modules))
+                    end;
                 {error, Reason} ->
-                    ?ERROR("Failed to copy ~s to ~s: ~p",
-                           [SourceFile, TempFile, Reason]),
-                    {error, {copy_failed, SourceFile, Reason}}
+                    {error, {source_file_unavailable, SourceFile, Reason}}
             end;
-
         {error, Reason} ->
-            ?ERROR("Invalid module name ~s for ~s: ~p",
-                   [ModuleName, SourceFile, Reason]),
-            {error, {invalid_module_name, ModuleName, Reason}}
+            {error, {invalid_module_name, ModuleName, SourceFile, Reason}}
     end.
 
-%% @doc Copy a file safely with error handling
--spec copy_file_safe(file:filename(), file:filename()) -> ok | {error, term()}.
-copy_file_safe(Source, Dest) ->
-    %% Check if destination already exists (shouldn't happen, but be safe)
-    _ = case filelib:is_file(Dest) of
-        true ->
-            ?WARN("Temporary file already exists: ~s", [Dest]),
-            %% Delete it and try again
-            file:delete(Dest);
-        false ->
-            ok
-    end,
-
-    %% Copy the file
-    case file:copy(Source, Dest) of
-        {ok, _BytesCopied} ->
-            ok;
+-spec source_readable(file:filename()) -> ok | {error, term()}.
+source_readable(SourceFile) ->
+    case file:open(SourceFile, [read, raw, binary]) of
+        {ok, IoDevice} ->
+            file:close(IoDevice);
         {error, Reason} ->
             {error, Reason}
     end.
+
+-spec package_info(file:filename(), file:filename()) -> package_info().
+package_info(SourceFile, SourceDir) ->
+    #{
+        source_file => SourceFile,
+        module_name => calculate_module_name(SourceFile, SourceDir),
+        source_dir => SourceDir
+    }.
 
 %%====================================================================
 %% Internal functions - Naming

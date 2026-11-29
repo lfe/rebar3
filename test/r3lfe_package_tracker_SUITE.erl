@@ -24,7 +24,7 @@
     is_temp_file_true/1,
     is_temp_file_false/1,
     cleanup_all_removes_packages/1,
-    cleanup_all_deletes_temp_files/1
+    cleanup_all_preserves_registered_files/1
 ]).
 
 %%====================================================================
@@ -43,7 +43,7 @@ all() ->
         is_temp_file_true,
         is_temp_file_false,
         cleanup_all_removes_packages,
-        cleanup_all_deletes_temp_files
+        cleanup_all_preserves_registered_files
     ].
 
 init_per_suite(Config) ->
@@ -261,7 +261,7 @@ cleanup_all_removes_packages(Config) ->
     ?assertEqual([], r3lfe_package_tracker:get_registered_packages()),
     ok.
 
-cleanup_all_deletes_temp_files(Config) ->
+cleanup_all_preserves_registered_files(Config) ->
     TestDir = ?config(test_dir, Config),
     r3lfe_package_tracker:init(),
 
@@ -282,6 +282,9 @@ cleanup_all_deletes_temp_files(Config) ->
     %% Cleanup
     ok = r3lfe_package_tracker:cleanup_all(),
 
-    %% File should be deleted
-    ?assertNot(filelib:is_file(TempFile)),
+    ?assertEqual(<<"content">>, read_file(TempFile)),
     ok.
+
+read_file(Path) ->
+    {ok, Bytes} = file:read_file(Path),
+    Bytes.

@@ -15,7 +15,7 @@ rebar3 lfe compile [OPTIONS]
 **Features:**
 - Incremental compilation (only changed files)
 - Header dependency tracking
-- Package support (nested modules)
+- Nested modules compile from original source paths; path-derived module identity collisions are rejected before compilation
 - Parallel compilation
 - Progress reporting
 
@@ -43,8 +43,7 @@ rebar3 lfe clean
 ```
 
 **What it removes:**
-- All `.beam` files in `ebin/`
-- Temporary package files
+- All `.beam` files in the application `ebin/` directory
 - Cached dependency information
 
 **Examples:**

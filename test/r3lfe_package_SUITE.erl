@@ -37,9 +37,12 @@
     is_package_file_nested/1,
     discover_files_nonexistent_dir/1,
     cleanup_packages_with_missing_file/1,
-    copy_file_safe_with_existing_dest/1,
+    flat_nested_collision_preserves_sources/1,
     discover_files_unreadable_dir/1,
-    calculate_module_name_windows_path/1
+    calculate_module_name_windows_path/1,
+    nested_path_collision_rejected/1,
+    missing_source_rejected_without_mutation/1,
+    flat_at_name_remains_valid_in_mixed_mapping/1
 ]).
 
 %%====================================================================
@@ -71,9 +74,12 @@ all() ->
         is_package_file_nested,
         discover_files_nonexistent_dir,
         cleanup_packages_with_missing_file,
-        copy_file_safe_with_existing_dest,
+        flat_nested_collision_preserves_sources,
         discover_files_unreadable_dir,
-        calculate_module_name_windows_path
+        calculate_module_name_windows_path,
+        nested_path_collision_rejected,
+        missing_source_rejected_without_mutation,
+        flat_at_name_remains_valid_in_mixed_mapping
     ].
 
 init_per_suite(Config) ->
@@ -236,80 +242,45 @@ is_nested_file_nested(Config) ->
 prepare_packages_single(Config) ->
     TestDir = ?config(test_dir, Config),
     SrcDir = filename:join(TestDir, "src"),
-
-    %% Create nested file
     SubDir = filename:join(SrcDir, "myapp"),
     ok = filelib:ensure_dir(filename:join(SubDir, "dummy")),
-
     SourceFile = filename:join(SubDir, "module.lfe"),
-    test_utils:write_file(SourceFile, "(defmodule myapp.module)\n"),
+    Contents = <<"(defmodule myapp.module)\n">>,
+    ok = file:write_file(SourceFile, Contents),
 
-    %% Prepare packages with {File, SourceDir} tuples
-    {ok, PackageInfos} = r3lfe_package:prepare_packages([{SourceFile, SrcDir}]),
-
-    ?assertEqual(1, length(PackageInfos)),
-
-    [Info] = PackageInfos,
-    ?assertMatch(#{
-        source_file := _,
-        temp_file := _,
-        module_name := "myapp.module",
-        source_dir := _
-    }, Info),
-
-    %% Check temp file exists
-    #{temp_file := TempFile} = Info,
-    ?assert(filelib:is_file(TempFile)),
-
-    %% Clean up
-    r3lfe_package:cleanup_packages(PackageInfos),
-    ?assert(not filelib:is_file(TempFile)),
-
+    Input = [{SourceFile, SrcDir}, {SourceFile, SrcDir}],
+    {ok, [Info]} = r3lfe_package:prepare_packages(Input),
+    {ok, [SecondInfo]} = r3lfe_package:prepare_packages(Input),
+    ?assertEqual(#{source_file => SourceFile,
+                   module_name => "myapp.module",
+                   source_dir => SrcDir}, Info),
+    ?assertEqual(Info, SecondInfo),
+    ?assertEqual(Contents, read_file(SourceFile)),
+    ok = r3lfe_package:cleanup_packages([Info]),
+    ok = r3lfe_package:cleanup_packages([SecondInfo]),
+    ok = r3lfe_package:cleanup_packages([Info]),
+    ?assertEqual(Contents, read_file(SourceFile)),
     ok.
 
 prepare_packages_multiple(Config) ->
     TestDir = ?config(test_dir, Config),
     SrcDir = filename:join(TestDir, "src"),
-
-    %% Create multiple nested files
-    Files = lists:map(
-        fun(N) ->
-            SubDir = filename:join([SrcDir, "pkg" ++ integer_to_list(N)]),
-            ok = filelib:ensure_dir(filename:join(SubDir, "dummy")),
-
-            File = filename:join(SubDir, "module.lfe"),
-            Content = io_lib:format("(defmodule pkg~p.module)\n", [N]),
-            test_utils:write_file(File, Content),
-            File
-        end,
-        lists:seq(1, 5)
-    ),
-
-    %% Prepare all packages with {File, SourceDir} tuples
-    FilesWithSrcDir = [{F, SrcDir} || F <- Files],
-    {ok, PackageInfos} = r3lfe_package:prepare_packages(FilesWithSrcDir),
-
-    ?assertEqual(5, length(PackageInfos)),
-
-    %% Verify all temp files exist
-    lists:foreach(
-        fun(#{temp_file := TempFile}) ->
-            ?assert(filelib:is_file(TempFile))
-        end,
-        PackageInfos
-    ),
-
-    %% Clean up
-    r3lfe_package:cleanup_packages(PackageInfos),
-
-    %% Verify all temp files deleted
-    lists:foreach(
-        fun(#{temp_file := TempFile}) ->
-            ?assert(not filelib:is_file(TempFile))
-        end,
-        PackageInfos
-    ),
-
+    Files = [begin
+        SubDir = filename:join([SrcDir, "pkg" ++ integer_to_list(N)]),
+        ok = filelib:ensure_dir(filename:join(SubDir, "dummy")),
+        File = filename:join(SubDir, "module.lfe"),
+        Content = io_lib:format("(defmodule pkg~p.module)~n", [N]),
+        test_utils:write_file(File, Content),
+        {File, iolist_to_binary(Content)}
+    end || N <- lists:seq(1, 5)],
+    {ok, Infos} = r3lfe_package:prepare_packages(
+                    [{F, SrcDir} || {F, _} <- Files]),
+    ?assertEqual(5, length(Infos)),
+    lists:foreach(fun({F, Bytes}) -> ?assertEqual(Bytes, read_file(F)) end,
+                  Files),
+    ok = r3lfe_package:cleanup_packages(Infos),
+    lists:foreach(fun({F, Bytes}) -> ?assertEqual(Bytes, read_file(F)) end,
+                  Files),
     ok.
 
 prepare_packages_none(Config) ->
@@ -332,84 +303,40 @@ prepare_packages_none(Config) ->
 cleanup_packages_success(Config) ->
     TestDir = ?config(test_dir, Config),
     SrcDir = filename:join(TestDir, "src"),
-
-    %% Create temp file manually
-    TempFile = filename:join(SrcDir, "temp.package.lfe"),
-    test_utils:write_file(TempFile, "(defmodule temp-package)\n"),
-
-    Info = #{
-        source_file => filename:join([SrcDir, "sub", "package.lfe"]),
-        temp_file => TempFile,
-        module_name => "temp.package",
-        source_dir => SrcDir
-    },
-
-    ?assert(filelib:is_file(TempFile)),
-
-    %% Clean up
-    ok = r3lfe_package:cleanup_packages([Info]),
-
-    ?assert(not filelib:is_file(TempFile)),
-
+    ok = filelib:ensure_dir(filename:join(SrcDir, "dummy")),
+    SourceFile = filename:join([SrcDir, "sub", "package.lfe"]),
+    ok = filelib:ensure_dir(SourceFile),
+    ok = file:write_file(SourceFile, <<"original">>),
+    LegacyInfo = #{source_file => SourceFile,
+                   temp_file => SourceFile,
+                   module_name => "temp.package",
+                   source_dir => SrcDir},
+    ok = r3lfe_package:cleanup_packages([LegacyInfo]),
+    ?assertEqual(<<"original">>, read_file(SourceFile)),
     ok.
-
-%%====================================================================
-%% Test Cases - Full Lifecycle
-%%====================================================================
 
 package_lifecycle_full(Config) ->
     TestDir = ?config(test_dir, Config),
     SrcDir = filename:join(TestDir, "src"),
-
-    %% Create complex structure
-    Structure = [
-        {"flat.lfe", "(defmodule flat)\n"},
-        {"my/nested.lfe", "(defmodule my.nested)\n"},
-        {"my/deep/module.lfe", "(defmodule my.deep.module)\n"}
-    ],
-
-    _Files = lists:map(
-        fun({Path, Content}) ->
-            FullPath = filename:join(SrcDir, Path),
-            ok = filelib:ensure_dir(FullPath),
-            test_utils:write_file(FullPath, Content),
-            FullPath
-        end,
-        Structure
-    ),
-
-    %% Discover all files
+    Structure = [{"flat.lfe", <<"flat-sentinel">>},
+                 {"my/nested.lfe", <<"nested-original">>},
+                 {"my/deep/module.lfe", <<"deep-original">>}],
+    Files = [begin
+        FullPath = filename:join(SrcDir, Rel),
+        ok = filelib:ensure_dir(FullPath),
+        ok = file:write_file(FullPath, Bytes),
+        {FullPath, Bytes}
+    end || {Rel, Bytes} <- Structure],
     AllFiles = r3lfe_package:discover_files(SrcDir),
-    ?assertEqual(3, length(AllFiles)),
-
-    %% Prepare packages with {File, SourceDir} tuples
-    FilesWithSrcDir = [{F, SrcDir} || F <- AllFiles],
-    {ok, PackageInfos} = r3lfe_package:prepare_packages(FilesWithSrcDir),
-
-    %% Should have 2 packages (flat.lfe is not a package)
-    ?assertEqual(2, length(PackageInfos)),
-
-    %% Verify package info is correct
-    ModuleNames = [maps:get(module_name, Info) || Info <- PackageInfos],
-    ?assert(lists:member("my.nested", ModuleNames)),
-    ?assert(lists:member("my.deep.module", ModuleNames)),
-
-    %% Verify cleanup works
-    ok = r3lfe_package:cleanup_packages(PackageInfos),
-
-    %% Verify temp files removed
-    lists:foreach(
-        fun(#{temp_file := TempFile}) ->
-            ?assert(not filelib:is_file(TempFile))
-        end,
-        PackageInfos
-    ),
-
+    {ok, Infos} = r3lfe_package:prepare_packages(
+                    [{F, SrcDir} || F <- AllFiles]),
+    ?assertEqual(2, length(Infos)),
+    lists:foreach(fun({F, Bytes}) -> ?assertEqual(Bytes, read_file(F)) end,
+                  Files),
+    ok = r3lfe_package:cleanup_packages(Infos),
+    lists:foreach(fun({F, Bytes}) -> ?assertEqual(Bytes, read_file(F)) end,
+                  Files),
     ok.
-
-%%====================================================================
-%% Additional Test Cases for Coverage
-%%====================================================================
 
 discover_files_with_symlinks(Config) ->
     TestDir = ?config(test_dir, Config),
@@ -474,29 +401,19 @@ prepare_packages_invalid_module_name(Config) ->
 prepare_packages_cleanup_on_error(Config) ->
     TestDir = ?config(test_dir, Config),
     SrcDir = filename:join(TestDir, "src"),
-
-    %% Create one valid and one invalid package
-    SubDir1 = filename:join([SrcDir, "valid"]),
-    SubDir2 = filename:join([SrcDir, "..invalid"]),
-    ok = filelib:ensure_dir(filename:join(SubDir1, "dummy")),
-    ok = filelib:ensure_dir(filename:join(SubDir2, "dummy")),
-
-    File1 = filename:join(SubDir1, "module1.lfe"),
-    File2 = filename:join(SubDir2, "module2.lfe"),
-    test_utils:write_file(File1, "(defmodule valid.module1)\n"),
-    test_utils:write_file(File2, "(defmodule invalid)\n"),
-
-    %% Prepare should cleanup partial success on error
+    ValidDir = filename:join(SrcDir, "valid"),
+    InvalidDir = filename:join(SrcDir, "..invalid"),
+    ok = filelib:ensure_dir(filename:join(ValidDir, "dummy")),
+    ok = filelib:ensure_dir(filename:join(InvalidDir, "dummy")),
+    File1 = filename:join(ValidDir, "module1.lfe"),
+    File2 = filename:join(InvalidDir, "module2.lfe"),
+    ok = file:write_file(File1, <<"valid-original">>),
+    ok = file:write_file(File2, <<"invalid-original">>),
     Result = r3lfe_package:prepare_packages([{File1, SrcDir}, {File2, SrcDir}]),
-
-    case Result of
-        {ok, _} -> ok;
-        {error, _} ->
-            %% Should have cleaned up any temp files
-            TempFile1 = filename:join(SrcDir, "valid.module1.lfe"),
-            ?assertNot(filelib:is_file(TempFile1))
-    end,
-
+    ?assertMatch({error, {invalid_module_name, _, _, _}}, Result),
+    ?assertEqual(<<"valid-original">>, read_file(File1)),
+    ?assertEqual(<<"invalid-original">>, read_file(File2)),
+    ?assertNot(filelib:is_file(filename:join(SrcDir, "valid.module1.lfe"))),
     ok.
 
 package_to_module_name_edge_cases(Config) ->
@@ -576,54 +493,33 @@ discover_files_nonexistent_dir(_Config) ->
 
     ok.
 
-cleanup_packages_with_missing_file(_Config) ->
-    %% Test cleanup when file is already deleted
-    PackageInfo = #{
-        source_file => "/tmp/source.lfe",
-        temp_file => "/tmp/nonexistent_temp.lfe",
-        module_name => "test",
-        source_dir => "/tmp"
-    },
-
-    %% Should not crash even if file doesn't exist
-    Result = r3lfe_package:cleanup_packages([PackageInfo]),
-
-    ?assertEqual(ok, Result),
-
+cleanup_packages_with_missing_file(Config) ->
+    TestDir = ?config(test_dir, Config),
+    UserFile = filename:join(TestDir, "user-source.lfe"),
+    ok = file:write_file(UserFile, <<"keep-me">>),
+    LegacyInfo = #{source_file => "/tmp/source.lfe",
+                   temp_file => UserFile,
+                   module_name => "user-source",
+                   source_dir => TestDir},
+    ?assertEqual(ok, r3lfe_package:cleanup_packages([LegacyInfo])),
+    ?assertEqual(<<"keep-me">>, read_file(UserFile)),
+    ?assertEqual(ok, r3lfe_package:cleanup_packages([LegacyInfo])),
+    ?assertEqual(<<"keep-me">>, read_file(UserFile)),
     ok.
 
-copy_file_safe_with_existing_dest(Config) ->
+flat_nested_collision_preserves_sources(Config) ->
     TestDir = ?config(test_dir, Config),
-
-    %% Create source and dest files
-    SourceFile = filename:join(TestDir, "source.lfe"),
-    DestFile = filename:join(TestDir, "dest.lfe"),
-
-    test_utils:write_file(SourceFile, "(defmodule source)\n"),
-    test_utils:write_file(DestFile, "(defmodule old)\n"),
-
-    %% copy_file_safe is not exported, but we can test via prepare_single_package
-    %% which uses it internally. Let's test the high-level behavior instead.
-
-    %% Actually, since copy_file_safe is internal, let's just verify that
-    %% prepare_packages handles this correctly
-
-    %% Create a nested file
-    NestedDir = filename:join(TestDir, "nested"),
-    ok = filelib:ensure_dir(filename:join(NestedDir, "dummy")),
-    NestedFile = filename:join(NestedDir, "pkg.lfe"),
-    test_utils:write_file(NestedFile, "(defmodule pkg)\n"),
-
-    %% Prepare it
-    Result = r3lfe_package:prepare_packages([{NestedFile, TestDir}]),
-
-    %% Should succeed
-    ?assertMatch({ok, [_]}, Result),
-
-    %% Cleanup
-    {ok, PackageInfos} = Result,
-    r3lfe_package:cleanup_packages(PackageInfos),
-
+    SrcDir = filename:join(TestDir, "src"),
+    FlatFile = filename:join(SrcDir, "my.pkg.lfe"),
+    NestedFile = filename:join([SrcDir, "my", "pkg.lfe"]),
+    ok = filelib:ensure_dir(NestedFile),
+    ok = file:write_file(FlatFile, <<"FLAT-SENTINEL">>),
+    ok = file:write_file(NestedFile, <<"nested-source">>),
+    Result = r3lfe_package:prepare_packages(
+               [{FlatFile, SrcDir}, {NestedFile, SrcDir}]),
+    ?assertMatch({error, {module_collision, "my.pkg", _, _}}, Result),
+    ?assertEqual(<<"FLAT-SENTINEL">>, read_file(FlatFile)),
+    ?assertEqual(<<"nested-source">>, read_file(NestedFile)),
     ok.
 
 discover_files_unreadable_dir(Config) ->
@@ -661,4 +557,48 @@ calculate_module_name_windows_path(Config) ->
     %% Should produce dotted notation
     ?assert(string:find(ModuleName, ".") =/= nomatch orelse ModuleName =:= "test"),
 
+    ok.
+
+read_file(Path) ->
+    {ok, Bytes} = file:read_file(Path),
+    Bytes.
+
+nested_path_collision_rejected(Config) ->
+    TestDir = ?config(test_dir, Config),
+    SrcDir = filename:join(TestDir, "src"),
+    FileA = filename:join([SrcDir, "a.b", "c.lfe"]),
+    FileB = filename:join([SrcDir, "a", "b.c.lfe"]),
+    ok = filelib:ensure_dir(FileA),
+    ok = filelib:ensure_dir(FileB),
+    ok = file:write_file(FileA, <<"first">>),
+    ok = file:write_file(FileB, <<"second">>),
+    ?assertEqual("a.b.c", r3lfe_package:calculate_module_name(FileA, SrcDir)),
+    ?assertEqual("a.b.c", r3lfe_package:calculate_module_name(FileB, SrcDir)),
+    ?assertMatch({error, {module_collision, "a.b.c", _, _}},
+                 r3lfe_package:prepare_packages([{FileA, SrcDir}, {FileB, SrcDir}])),
+    ?assertEqual(<<"first">>, read_file(FileA)),
+    ?assertEqual(<<"second">>, read_file(FileB)),
+    ok.
+
+missing_source_rejected_without_mutation(Config) ->
+    TestDir = ?config(test_dir, Config),
+    SrcDir = filename:join(TestDir, "src"),
+    Missing = filename:join([SrcDir, "nested", "missing.lfe"]),
+    ?assertMatch({error, {source_file_unavailable, Missing, enoent}},
+                 r3lfe_package:prepare_packages([{Missing, SrcDir}])),
+    ok.
+
+flat_at_name_remains_valid_in_mixed_mapping(Config) ->
+    TestDir = ?config(test_dir, Config),
+    SrcDir = filename:join(TestDir, "src"),
+    Flat = filename:join(SrcDir, "flat@ok.lfe"),
+    Nested = filename:join([SrcDir, "my", "nested.lfe"]),
+    ok = filelib:ensure_dir(Nested),
+    ok = file:write_file(Flat, <<"flat-original">>),
+    ok = file:write_file(Nested, <<"nested-original">>),
+    {ok, [Info]} = r3lfe_package:prepare_packages(
+                     [{Flat, SrcDir}, {Nested, SrcDir}]),
+    ?assertEqual("my.nested", maps:get(module_name, Info)),
+    ?assertEqual(<<"flat-original">>, read_file(Flat)),
+    ?assertEqual(<<"nested-original">>, read_file(Nested)),
     ok.
