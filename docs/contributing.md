@@ -6,8 +6,8 @@ Thanks for your interest in contributing!
 
 ### Prerequisites
 
-- Erlang/OTP 24+ (27 recommended)
-- rebar3 3.22+
+- Erlang/OTP 27-29
+- rebar3 3.27.0
 - git
 - make
 

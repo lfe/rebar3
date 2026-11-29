@@ -14,7 +14,7 @@
 
 * **🚀 Fast**: Incremental compilation is 10-30x faster than full rebuilds
 * **🎯 Correct**: Header changes automatically trigger recompilation
-* **🛡️ Reliable**: >90% test coverage, tested on Erlang/OTP 25-29
+* **🛡️ Reliable**: >90% test coverage, tested on Erlang/OTP 27-29
 * **📦 Powerful**: Nested module packages with proper cleanup
 * **💬 Clear**: Professional error messages that help you fix issues
 * **🔧 Modern**: Uses rebar3's latest compiler infrastructure
@@ -177,8 +177,6 @@ Without `--path`, `format` operates on the source directories configured in
 | 29         | 3.27    | 0.5.x  | ✅ Tested |
 | 28         | 3.27    | 0.5.x  | ✅ Tested |
 | 27         | 3.27    | 0.5.x  | ✅ Tested |
-| 26         | 3.27    | 0.5.x  | ✅ Tested |
-| 25         | 3.24    | 0.5.x  | ✅ Tested |
 
 ## Breaking Changes from 0.4.x
 
@@ -220,7 +218,7 @@ Apache 2.0 - See [LICENSE](LICENSE)
 [gh-actions]: https://github.com/lfe/rebar3/actions
 [lfe]: https://github.com/lfe/lfe
 [lfe-badge]: https://img.shields.io/badge/lfe-2.x-blue.svg
-[erlang-badge]: https://img.shields.io/badge/erlang-25+-blue.svg
+[erlang-badge]: https://img.shields.io/badge/erlang-27+-blue.svg
 [versions]: https://github.com/lfe/rebar3/blob/release/0.5.x/.github/workflows/ci.yml
 [github-tag]: https://github.com/lfe/rebar3/tags
 [github-tag-badge]: https://img.shields.io/github/tag/lfe/rebar3.svg

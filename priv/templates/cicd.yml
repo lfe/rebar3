@@ -14,18 +14,19 @@ jobs:
 
   builds:
     name: Erlang ${{{{ matrix.otp-version }}}}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
+      fail-fast: false
       matrix:
-        otp-version: ['28' ,'27', '26', '25', '24']
+        otp-version: ['29', '28', '27']
 
     steps:
     - uses: actions/checkout@v4
     - uses: erlef/setup-beam@v1
       with:
         otp-version: ${{{{ matrix.otp-version }}}}
-        rebar3-version: ${{{{ matrix.otp-version >= 26 && '3.25' || '3.23' }}}}
+        rebar3-version: '3.27.0'
     - name: Compile
       run: rebar3 compile
     - name: Xref Checks
@@ -33,6 +34,6 @@ jobs:
     - name: Dialyzer
       run: rebar3 dialyzer
     - name: Proper Tests
-      run: rebar3 as test do compile, proper --regressions
+      run: rebar3 as test 'do' compile, proper --regressions
     - name: Run Unit Tests
       run: rebar3 as test lfe ltest
