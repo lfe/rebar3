@@ -75,7 +75,9 @@ do(State) ->
                         ?INFO("Running release command: ~s",
                               [format_command_args(CommandArgs)]),
 
-                        Result = run_release_command(ReleaseScript, CommandArgs),
+                        LfeConfig = rebar_state:get(State, lfe, []),
+                        Timeout = command_timeout(LfeConfig, 30000),
+                        Result = run_release_command(ReleaseScript, CommandArgs, Timeout),
 
                         ?DEBUG("Command result: ~p", [Result]),
 
@@ -118,6 +120,8 @@ format_error({release_command_failed, Status}) ->
     io_lib:format("Release command failed with status: ~p", [Status]);
 format_error(release_command_timeout) ->
     "Release command timed out";
+format_error({release_command_cleanup_failed, Reason}) ->
+    io_lib:format("Release command timed out and child cleanup failed: ~p", [Reason]);
 format_error(Reason) ->
     io_lib:format("~p", [Reason]).
 
@@ -226,16 +230,11 @@ get_release_output_dir(State) ->
     end.
 
 %% @doc Execute a release command
--spec run_release_command(string(), [string()]) ->
-    ok | {error, {release_command_failed, integer()} | release_command_timeout}.
-run_release_command(ReleaseScript, CommandArgs) ->
-    %% Ensure script is executable
-    ok = file:change_mode(ReleaseScript, 8#755),
-
+-spec run_release_command(string(), [string()], pos_integer() | infinity) ->
+    ok | {error, term()}.
+run_release_command(ReleaseScript, CommandArgs, Timeout) ->
     ?DEBUG("Executing: ~s", [build_command_line(ReleaseScript, CommandArgs)]),
-
-    %% Execute command
-    execute_command(ReleaseScript, CommandArgs).
+    execute_command(ReleaseScript, CommandArgs, Timeout).
 
 %% @doc Build command line string
 -spec build_command_line(file:filename(), string() | [string()]) -> string().
@@ -245,16 +244,17 @@ build_command_line(ReleaseScript, CommandOrArgs) ->
                  [shell_quote(Arg) || Arg <- CommandArgs]], " ").
 
 %% @doc Execute command and handle output
--spec execute_command(string(), [string()]) ->
-    ok | {error, {release_command_failed, integer()} | release_command_timeout}.
-execute_command(ReleaseScript, [Command | _] = CommandArgs) ->
+-spec execute_command(string(), [string()], pos_integer() | infinity) ->
+    ok | {error, term()}.
+execute_command(ReleaseScript, [Command | _] = CommandArgs, Timeout) ->
     %% Determine if command is interactive
     case is_interactive_command(Command) of
         true ->
             %% Interactive commands (console, attach) need special handling
+            ok = file:change_mode(ReleaseScript, 8#755),
             execute_interactive(build_command_line(ReleaseScript, CommandArgs));
         false ->
-            execute_non_interactive(ReleaseScript, CommandArgs)
+            execute_non_interactive(ReleaseScript, CommandArgs, Timeout)
     end.
 
 %% @doc Check if command requires interactive terminal
@@ -281,52 +281,29 @@ execute_interactive(CmdLine) ->
     ok.
 
 %% @doc Execute non-interactive command
--spec execute_non_interactive(string(), [string()]) ->
-    ok | {error, {release_command_failed, integer()} | release_command_timeout}.
-execute_non_interactive(ReleaseScript, CommandArgs) ->
-    %% Use port for better output handling
-    Port = open_port(
-        {spawn_executable, ReleaseScript},
-        [stream, exit_status, use_stdio, stderr_to_stdout, in, eof,
-         {args, CommandArgs}]
-    ),
-
-    collect_output(Port).
-
-%% @doc Collect output from port
--spec collect_output(port()) ->
-    ok | {error, {release_command_failed, integer()} | release_command_timeout}.
-collect_output(Port) ->
-    receive
-        {Port, {data, Data}} ->
-            io:format("~s", [Data]),
-            collect_output(Port);
-        {Port, eof} ->
-            port_close(Port),
-            receive
-                {Port, {exit_status, 0}} ->
-                    ok;
-                {Port, {exit_status, Status}} ->
-                    ?WARN("Command exited with status: ~p", [Status]),
-                    {error, {release_command_failed, Status}}
-            after 1000 ->
-                ok
-            end;
-        {Port, {exit_status, Status}} ->
-            port_close(Port),
-            case Status of
-                0 ->
-                    ok;
-                _ ->
-                    ?WARN("Command exited with status: ~p", [Status]),
-                    {error, {release_command_failed, Status}}
-            end
-    after 30000 ->
-        %% Timeout after 30 seconds
-        ?WARN("Command timed out", []),
-        port_close(Port),
-        {error, release_command_timeout}
+-spec execute_non_interactive(string(), [string()], pos_integer() | infinity) ->
+    ok | {error, term()}.
+execute_non_interactive(ReleaseScript, CommandArgs, Timeout) ->
+    case r3lfe_command:run(ReleaseScript, CommandArgs, Timeout) of
+        ok ->
+            ok;
+        {error, {command_failed, Status}} ->
+            ?WARN("Command exited with status: ~p", [Status]),
+            {error, {release_command_failed, Status}};
+        {error, command_timeout} ->
+            ?WARN("Command timed out", []),
+            {error, release_command_timeout};
+        {error, {command_cleanup_failed, Reason}} ->
+            {error, {release_command_cleanup_failed, Reason}};
+        {error, {command_start_failed, Reason}} ->
+            {error, {run_error, {command_start_failed, Reason}}}
     end.
+
+-spec command_timeout(term(), pos_integer() | infinity) -> term().
+command_timeout(Config, Default) when is_list(Config) ->
+    proplists:get_value(command_timeout, Config, Default);
+command_timeout(Other, _Default) ->
+    {invalid_lfe_config, Other}.
 
 -spec normalize_command_args(string() | [string()]) -> [string()].
 normalize_command_args([]) ->

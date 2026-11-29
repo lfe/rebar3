@@ -7,13 +7,12 @@
     format_error/1
 ]).
 
-%% Exported for testing
+%% Exported for provider tests
 -ifdef(TEST).
 -export([
     find_escript/1,
     determine_escript_path/1,
-    parse_args/1,
-    build_command/2
+    parse_args/1
 ]).
 -endif.
 
@@ -64,11 +63,18 @@ do(State) ->
                 %% Execute escript
                 ?INFO("Running ~s with args: ~p", [EscriptPath, Args]),
 
-                Result = run_escript(EscriptPath, Args),
+                LfeConfig = rebar_state:get(State, lfe, []),
+                Timeout = command_timeout(LfeConfig, infinity),
+                Result = run_escript(EscriptPath, Args, Timeout),
 
                 ?DEBUG("Escript result: ~p", [Result]),
 
-                {ok, State}
+                case Result of
+                    ok ->
+                        {ok, State};
+                    {error, CommandReason} ->
+                        {error, lists:flatten(format_error({execution_failed, CommandReason}))}
+                end
         end
     catch
         throw:{error, Reason} ->
@@ -87,6 +93,16 @@ format_error({escript_not_found, Path}) ->
         [Path]
     );
 format_error({run_error, Reason}) ->
+    io_lib:format("Escript execution failed: ~p", [Reason]);
+format_error({execution_failed, {command_failed, Status}}) ->
+    io_lib:format("Escript exited with status: ~p", [Status]);
+format_error({execution_failed, command_timeout}) ->
+    "Escript command timed out";
+format_error({execution_failed, {command_start_failed, Reason}}) ->
+    io_lib:format("Could not start escript: ~p", [Reason]);
+format_error({execution_failed, {command_cleanup_failed, Reason}}) ->
+    io_lib:format("Escript timed out and child cleanup failed: ~p", [Reason]);
+format_error({execution_failed, Reason}) ->
     io_lib:format("Escript execution failed: ~p", [Reason]);
 format_error(Reason) ->
     io_lib:format("~p", [Reason]).
@@ -144,48 +160,16 @@ parse_args(State) ->
         ["--" | Args] -> Args
     end.
 
-%% @doc Execute the escript
--spec run_escript(string(), [string()]) -> ok.
-run_escript(EscriptPath, Args) ->
-    %% Build command
-    Cmd = build_command(EscriptPath, Args),
+-spec run_escript(string(), [string()], pos_integer() | infinity) ->
+    ok | {error, term()}.
+run_escript(EscriptPath, Args, Timeout) ->
+    r3lfe_command:run(EscriptPath, Args, Timeout).
 
-    ?DEBUG("Executing: ~s", [Cmd]),
-
-    %% Execute and capture output
-    Port = open_port(
-        {spawn, Cmd},
-        [stream, exit_status, use_stdio, stderr_to_stdout, in, eof]
-    ),
-
-    collect_output(Port).
-
-%% @doc Build command string
--spec build_command(file:filename(), [string()]) -> string().
-build_command(EscriptPath, Args) ->
-    %% Ensure escript is executable
-    ok = file:change_mode(EscriptPath, 8#755),
-
-    %% Build command
-    string:join([EscriptPath | Args], " ").
-
-%% @doc Collect output from port
--spec collect_output(port()) -> ok.
-collect_output(Port) ->
-    receive
-        {Port, {data, Data}} ->
-            io:format("~s", [Data]),
-            collect_output(Port);
-        {Port, eof} ->
-            port_close(Port),
-            receive
-                {Port, {exit_status, 0}} ->
-                    ok;
-                {Port, {exit_status, Status}} ->
-                    ?WARN("Escript exited with status: ~p", [Status]),
-                    ok
-            end
-    end.
+-spec command_timeout(term(), pos_integer() | infinity) -> term().
+command_timeout(Config, Default) when is_list(Config) ->
+    proplists:get_value(command_timeout, Config, Default);
+command_timeout(Other, _Default) ->
+    {invalid_lfe_config, Other}.
 
 -spec info(string()) -> iolist().
 info(Description) ->
@@ -201,6 +185,10 @@ info(Description) ->
         "  3. Project app name as fallback~n"
         "~n"
         "Arguments are passed directly to the escript's main/1 function.~n"
+        "The escript stdin is not forwarded. Its output is streamed, and a~n"
+        "nonzero exit status is reported as a command failure. The default~n"
+        "timeout is infinity; {lfe, [{command_timeout, Milliseconds}]} sets~n"
+        "an inactivity timeout (or use infinity explicitly).~n"
         "~n"
         "Examples:~n"
         "  rebar3 lfe run-escript~n"

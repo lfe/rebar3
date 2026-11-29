@@ -434,8 +434,22 @@ rebar3 lfe run-escript [-- ARGS...]
 
 **Features:**
 - Automatically finds built escript
-- Captures and displays output
-- Passes through exit codes
+- Streams merged stdout and stderr
+- Reports a nonzero child exit as a command failure
+- Does not forward rebar3's stdin to the escript
+
+The default timeout is `infinity`, so a long-running escript is not stopped
+unless a timeout is configured. To set an inactivity timeout in milliseconds
+(reset whenever the child writes output), add this to `rebar.config`:
+
+```erlang
+{lfe, [{command_timeout, 30000}]}.
+```
+
+Use `{command_timeout, infinity}` to state the unbounded default explicitly.
+On timeout, the runner terminates and observes the immediate child process, then
+closes its port. It does not supervise detached grandchildren. The executable
+must already be executable; the command does not change its file mode.
 
 **Examples:**
 ```bash
@@ -487,6 +501,19 @@ rebar3 lfe run-release versions
 # Code Evaluation
 rebar3 lfe run-release eval "application:which_applications()."
 ```
+
+For noninteractive commands, stdout and stderr are streamed together, the
+child's exit status is returned, and stdin is not forwarded. Their default
+inactivity timeout is 30 seconds; output resets the timer. Configure another
+positive number of milliseconds or `infinity` with the same `{lfe,
+[{command_timeout, Value}]}` setting shown above. This is an inactivity timeout,
+not a total runtime limit. On timeout, the immediate child is terminated and
+observed before the port is closed; detached grandchildren are outside this
+runner's ownership. The timeout setting applies to noninteractive commands;
+console, remote-console, attach, and foreground continue through the existing
+interactive path.
+The release script must already have its executable bit set; `run-release`
+does not change its file mode.
 
 **Typical Workflow:**
 ```bash

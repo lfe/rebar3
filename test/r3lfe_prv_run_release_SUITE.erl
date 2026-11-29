@@ -34,6 +34,7 @@
     build_command_line_with_args/1,
     run_release_forwards_arguments/1,
     run_release_nonzero_status_returns_error/1,
+    run_release_configured_timeout_kills_child/1,
     is_interactive_command_console/1,
     is_interactive_command_status/1,
     find_release_script_path/1,
@@ -68,6 +69,7 @@ all() ->
         build_command_line_with_args,
         run_release_forwards_arguments,
         run_release_nonzero_status_returns_error,
+        run_release_configured_timeout_kills_child,
         is_interactive_command_console,
         is_interactive_command_status,
         find_release_script_path,
@@ -360,6 +362,7 @@ run_release_forwards_arguments(Config) ->
         "exit 11\n"
     ],
     test_utils:write_file(ScriptPath, Script),
+    ok = file:change_mode(ScriptPath, 8#755),
     State1 = rebar_state:command_args(State, ["eval", "otp_root_server:ping()."]),
 
     ct:capture_start(),
@@ -386,6 +389,7 @@ run_release_nonzero_status_returns_error(Config) ->
         "exit 7\n"
     ],
     test_utils:write_file(ScriptPath, Script),
+    ok = file:change_mode(ScriptPath, 8#755),
     State1 = rebar_state:command_args(State, ["rpc", "otp_root_server", "ping", "[]"]),
 
     ct:capture_start(),
@@ -398,6 +402,32 @@ run_release_nonzero_status_returns_error(Config) ->
     ?assert(string:find(Msg, "status: 7") =/= nomatch),
     ?assert(string:find(Output, "failing-release-command") =/= nomatch),
 
+    ok.
+
+run_release_configured_timeout_kills_child(Config) ->
+    TestDir = ?config(test_dir, Config),
+    RelOut = filename:join([TestDir, "_build", "default", "rel"]),
+    State0 = create_test_state(TestDir, "myapp", RelOut),
+    State1 = rebar_state:set(State0, lfe, [{command_timeout, 1500}]),
+    RelDir = filename:join([RelOut, "myapp", "bin"]),
+    ScriptPath = filename:join(RelDir, "myapp"),
+    PidFile = filename:join(TestDir, "release-child.pid"),
+    ok = filelib:ensure_dir(filename:join(RelDir, "dummy")),
+    Script = [
+        "#!/bin/sh\n",
+        "echo $$ > '", PidFile, "'\n",
+        "echo release-child-ready\n",
+        "exec /bin/sleep 30\n"
+    ],
+    ok = test_utils:write_file(ScriptPath, Script),
+    ok = file:change_mode(ScriptPath, 8#755),
+    State = rebar_state:command_args(State1, ["status"]),
+    Result = r3lfe_prv_run_release:do(State),
+    ?assertMatch({error, _}, Result),
+    {error, Error} = Result,
+    ?assert(string:find(Error, "timed out") =/= nomatch),
+    {ok, PidText} = file:read_file(PidFile),
+    ?assertNot(pid_alive(binary_to_list(PidText))),
     ok.
 
 is_interactive_command_console(_Config) ->
@@ -491,3 +521,14 @@ create_test_state(TestDir, AppName, OutputDir) ->
     State2 = rebar_state:set(State1, relx, RelxConfig),
 
     State2.
+
+pid_alive(Pid) ->
+    Port = open_port({spawn_executable, "/bin/kill"},
+                     [exit_status, {args, ["-0", string:trim(Pid)]}]),
+    receive
+        {Port, {exit_status, 0}} -> true;
+        {Port, {exit_status, _Status}} -> false
+    after 2000 ->
+        port_close(Port),
+        true
+    end.

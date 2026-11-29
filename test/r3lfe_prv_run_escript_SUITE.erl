@@ -24,8 +24,12 @@
     parse_args_empty/1,
     parse_args_with_separator/1,
     parse_args_multiple_args/1,
-    build_command_no_args/1,
-    build_command_with_args/1,
+    command_runner_preserves_argv_and_status/1,
+    command_runner_eof_before_status/1,
+    command_runner_invalid_timeout_and_spawn/1,
+    command_runner_timeout_kills_child/1,
+    command_runner_output_resets_timeout/1,
+    run_escript_provider_reports_failure/1,
     determine_escript_path_from_config/1,
     format_error_escript_not_found/1,
     format_error_run_error/1,
@@ -47,8 +51,12 @@ all() ->
         parse_args_empty,
         parse_args_with_separator,
         parse_args_multiple_args,
-        build_command_no_args,
-        build_command_with_args,
+        command_runner_preserves_argv_and_status,
+        command_runner_eof_before_status,
+        command_runner_invalid_timeout_and_spawn,
+        command_runner_timeout_kills_child,
+        command_runner_output_resets_timeout,
+        run_escript_provider_reports_failure,
         determine_escript_path_from_config,
         format_error_escript_not_found,
         format_error_run_error,
@@ -179,33 +187,118 @@ parse_args_multiple_args(_Config) ->
     ?assertEqual(["arg1", "arg2", "--verbose"], Result),
     ok.
 
-build_command_no_args(Config) ->
+command_runner_preserves_argv_and_status(Config) ->
     TestDir = ?config(test_dir, Config),
-    EscriptPath = filename:join(TestDir, "my_escript"),
-
-    %% Create a dummy escript file
-    ok = file:write_file(EscriptPath, <<"#!/usr/bin/env escript\nmain(_) -> ok.">>),
-
-    Result = r3lfe_prv_run_escript:build_command(EscriptPath, []),
-    ?assertEqual(EscriptPath, Result),
-
-    %% Verify file is executable
-    {ok, FileInfo} = file:read_file_info(EscriptPath),
-    Mode = FileInfo#file_info.mode,
-    ?assert((Mode band 8#111) > 0, "File should be executable"),
+    Script = filename:join(TestDir, "argv fixture.sh"),
+    ArgvFile = filename:join(TestDir, "argv.bin"),
+    Args = ["hello world", "", "quote'and\"", "123", "; touch must-not-exist",
+            "$(touch also-must-not-exist)"],
+    ScriptText = [
+        "#!/bin/sh\n",
+        "printf '%s\\0' \"$@\" > '", ArgvFile, "'\n",
+        "printf 'runner-stdout-marker\\n'\n",
+        "printf 'runner-stderr-marker\\n' >&2\n",
+        "exit 7\n"
+    ],
+    ok = write_executable(Script, ScriptText),
+    ct:capture_start(),
+    Result = r3lfe_command:run(Script, Args, infinity),
+    Output = lists:flatten(ct:capture_get()),
+    ct:capture_stop(),
+    ExpectedArgv = iolist_to_binary(lists:join([0], Args) ++ [0]),
+    {ok, ActualArgv} = file:read_file(ArgvFile),
+    ?assertEqual(ExpectedArgv, ActualArgv),
+    ?assertEqual({error, {command_failed, 7}}, Result),
+    ?assert(string:find(Output, "runner-stdout-marker") =/= nomatch),
+    ?assert(string:find(Output, "runner-stderr-marker") =/= nomatch),
+    ?assertNot(filelib:is_file("must-not-exist")),
+    ?assertNot(filelib:is_file("also-must-not-exist")),
     ok.
 
-build_command_with_args(Config) ->
+command_runner_eof_before_status(Config) ->
     TestDir = ?config(test_dir, Config),
-    EscriptPath = filename:join(TestDir, "my_escript"),
+    Script = filename:join(TestDir, "eof first.sh"),
+    ok = write_executable(Script,
+        "#!/bin/sh\nexec 1>&- 2>&-\n/bin/sleep 0.2\nexit 7\n"),
+    ?assertEqual({error, {command_failed, 7}}, r3lfe_command:run(Script, [], 3000)),
+    ok.
 
-    %% Create a dummy escript file
-    ok = file:write_file(EscriptPath, <<"#!/usr/bin/env escript\nmain(_) -> ok.">>),
+command_runner_invalid_timeout_and_spawn(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Marker = filename:join(TestDir, "must-not-run"),
+    Script = filename:join(TestDir, "must-not-run.sh"),
+    ok = write_executable(Script, ["#!/bin/sh\ntouch '", Marker, "'\n"]),
+    ?assertMatch({error, {command_start_failed, {invalid_command_timeout, 0}}},
+        r3lfe_command:run(Script, [], 0)),
+    ?assertMatch({error, {command_start_failed, _}},
+        r3lfe_command:run(filename:join(TestDir, "missing executable"), [], infinity)),
+    ?assertMatch({error, {command_start_failed, _}},
+        r3lfe_command:run(filename:join(TestDir, "not executable"), [], infinity)),
+    ?assertNot(filelib:is_file(Marker)),
+    ok.
 
-    Args = ["arg1", "arg2", "--verbose"],
-    Result = r3lfe_prv_run_escript:build_command(EscriptPath, Args),
-    Expected = string:join([EscriptPath | Args], " "),
-    ?assertEqual(Expected, Result),
+command_runner_timeout_kills_child(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Script = filename:join(TestDir, "silent child.sh"),
+    PidFile = filename:join(TestDir, "child.pid"),
+    Marker = filename:join(TestDir, "late-marker"),
+    ok = write_executable(Script, [
+        "#!/bin/sh\n",
+        "echo $$ > '", PidFile, "'\n",
+        "echo child-ready\n",
+        "exec /bin/sleep 30\n",
+        "echo late > '", Marker, "'\n"
+    ]),
+    PortsBefore = lists:sort(erlang:ports()),
+    ?assertEqual({error, command_timeout}, r3lfe_command:run(Script, [], 1500)),
+    PortsAfter = lists:sort(erlang:ports()),
+    ?assertEqual(PortsBefore, PortsAfter),
+    {ok, PidText} = file:read_file(PidFile),
+    ?assertNot(pid_alive(binary_to_list(PidText))),
+    ?assertNot(filelib:is_file(Marker)),
+    ok.
+
+command_runner_output_resets_timeout(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Script = filename:join(TestDir, "steady output.sh"),
+    ok = write_executable(Script,
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 4 ]; do echo steady-stdout; echo steady-stderr >&2; /bin/sleep 0.06; i=$((i + 1)); done\nexit 0\n"),
+    ct:capture_start(),
+    Result = r3lfe_command:run(Script, [], 150),
+    Output = lists:flatten(ct:capture_get()),
+    ct:capture_stop(),
+    ?assertEqual(ok, Result),
+    ?assert(string:find(Output, "steady-stdout") =/= nomatch),
+    ?assert(string:find(Output, "steady-stderr") =/= nomatch),
+    ok.
+
+run_escript_provider_reports_failure(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Script = filename:join(TestDir, "provider failure.sh"),
+    ok = write_executable(Script,
+        "#!/bin/sh\necho provider-stdout\necho provider-stderr >&2\nexit 7\n"),
+    State0 = rebar_state:escript_path(rebar_state:new(), Script),
+    State = rebar_state:command_args(State0, ["--", "one arg"]),
+    ct:capture_start(),
+    Result = r3lfe_prv_run_escript:do(State),
+    Output = lists:flatten(ct:capture_get()),
+    ct:capture_stop(),
+    ?assertMatch({error, _}, Result),
+    {error, Error} = Result,
+    ?assert(string:find(Error, "status: 7") =/= nomatch),
+    ?assert(string:find(Output, "provider-stdout") =/= nomatch),
+    ?assert(string:find(Output, "provider-stderr") =/= nomatch),
+    SuccessScript = filename:join(TestDir, "provider success.sh"),
+    ok = write_executable(SuccessScript,
+        "#!/bin/sh\necho success-stdout\necho success-stderr >&2\nexit 0\n"),
+    SuccessState = rebar_state:escript_path(rebar_state:new(), SuccessScript),
+    ct:capture_start(),
+    SuccessResult = r3lfe_prv_run_escript:do(SuccessState),
+    SuccessOutput = lists:flatten(ct:capture_get()),
+    ct:capture_stop(),
+    ?assertMatch({ok, _}, SuccessResult),
+    ?assert(string:find(SuccessOutput, "success-stdout") =/= nomatch),
+    ?assert(string:find(SuccessOutput, "success-stderr") =/= nomatch),
     ok.
 
 determine_escript_path_from_config(Config) ->
@@ -250,3 +343,18 @@ format_error_generic(_Config) ->
     Result = r3lfe_prv_run_escript:format_error(Error),
     ?assert(is_list(Result)),
     ok.
+
+write_executable(Path, Content) ->
+    ok = test_utils:write_file(Path, Content),
+    file:change_mode(Path, 8#755).
+
+pid_alive(Pid) ->
+    Port = open_port({spawn_executable, "/bin/kill"},
+                     [exit_status, {args, ["-0", string:trim(Pid)]}]),
+    receive
+        {Port, {exit_status, 0}} -> true;
+        {Port, {exit_status, _Status}} -> false
+    after 2000 ->
+        port_close(Port),
+        true
+    end.
