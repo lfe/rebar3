@@ -102,6 +102,16 @@ format_error({read_error, File, Reason}) ->
     io_lib:format("Failed to read ~s: ~p", [File, Reason]);
 format_error({write_error, File, Reason}) ->
     io_lib:format("Failed to write ~s: ~p", [File, Reason]);
+format_error({render_error, Reason}) ->
+    io_lib:format("Failed to render LFE output: ~p", [Reason]);
+format_error({input_output_alias, File}) ->
+    io_lib:format("Input and output refer to the same file: ~s", [File]);
+format_error({output_symlink, File}) ->
+    io_lib:format("Refusing to replace output symlink: ~s", [File]);
+format_error({output_not_regular, File}) ->
+    io_lib:format("Output is not a regular file: ~s", [File]);
+format_error({conversion_error, Output, Reason}) ->
+    io_lib:format("Failed to publish ~s: ~p", [Output, Reason]);
 format_error({confabulate_error, Reason}) ->
     io_lib:format("Conversion failed: ~p", [Reason]);
 format_error(Reason) ->
@@ -134,59 +144,44 @@ convert_file(InputFile, OutputFile, Force) ->
         false ->
             {error, {input_not_found, InputFile}};
         true ->
-            %% Check output doesn't exist (unless force)
-            case filelib:is_file(OutputFile) andalso not Force of
-                true ->
-                    {error, {output_exists, OutputFile}};
-                false ->
-                    do_conversion(InputFile, OutputFile)
-            end
+            do_conversion(InputFile, OutputFile, Force)
     end.
 
 %% @doc Perform the actual conversion
--spec do_conversion(file:filename(), file:filename()) -> ok | {error, term()}.
-do_conversion(InputFile, OutputFile) ->
+-spec do_conversion(file:filename(), file:filename(), boolean()) ->
+    ok | {error, term()}.
+do_conversion(InputFile, OutputFile, Force) ->
     ?DEBUG("Reading Erlang file: ~s", [InputFile]),
 
     %% Read Erlang terms via file:consult/1
     case file:consult(InputFile) of
         {ok, Terms} ->
             ?DEBUG("Read ~p terms", [length(Terms)]),
-            write_lfe_file(OutputFile, Terms);
+            case render_lfe(Terms) of
+                {ok, Bytes} ->
+                    case r3lfe_conversion:write_file(
+                           InputFile, OutputFile, Force,
+                           fun(Device) -> file:write(Device, Bytes) end) of
+                        ok -> ok;
+                        {error, {output_exists, _} = Reason} -> {error, Reason};
+                        {error, Reason} ->
+                            {error, {conversion_error, OutputFile, Reason}}
+                    end;
+                {error, Reason} -> {error, {render_error, Reason}}
+            end;
         {error, Reason} ->
             {error, {read_error, InputFile, Reason}}
     end.
 
-%% @doc Write terms as LFE data, one per line
--spec write_lfe_file(file:filename(), [term()]) -> ok | {error, term()}.
-write_lfe_file(OutputFile, Terms) ->
-    try
-        %% Delete existing file if present
-        _ = file:delete(OutputFile),
-
-        lists:foreach(
-            fun(Term) ->
-                ok = append_lfe_term(OutputFile, Term)
-            end,
-            Terms
-        ),
-
-        ok
-    catch
-        error:Reason ->
-            {error, {write_error, OutputFile, Reason}}
-    end.
-
-%% @doc Append a single term to the output file in LFE syntax
--spec append_lfe_term(file:filename(), term()) -> ok.
-append_lfe_term(OutputFile, Term) ->
-    LfeTerm = [lfe_io:print1(Term), "\n"],
-
-    case file:write_file(OutputFile, LfeTerm, [append]) of
-        ok ->
-            ok;
-        {error, Reason} ->
-            throw({error, {write_error, OutputFile, Reason}})
+%% Render fully before the publisher allocates any output resource. LFE 2.2.2
+%% uses Latin-1 file syntax; reject symbols it cannot represent.
+-spec render_lfe([term()]) -> {ok, binary()} | {error, term()}.
+render_lfe(Terms) ->
+    Chars = lists:join("\n", [lfe_io:print1(Term) || Term <- Terms]),
+    case unicode:characters_to_binary(Chars, unicode, latin1) of
+        Bytes when is_binary(Bytes) -> {ok, Bytes};
+        {error, _Good, Bad} -> {error, {not_latin1, Bad}};
+        {incomplete, _Good, Bad} -> {error, {incomplete_latin1, Bad}}
     end.
 
 -spec info(string()) -> iolist().

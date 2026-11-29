@@ -58,9 +58,9 @@ convert_config_file(Config) ->
     %% Create simplified config file (avoiding deep nesting for now)
     ConfigFile = filename:join(TestDir, "app.config.lfe"),
     test_utils:write_file(ConfigFile,
-        "(#(myapp 8080 \"localhost\")\n"
-        " #(sasl false)\n"
-        " #(lager info))\n"
+        "#(myapp 8080 \"localhost\")\n"
+        "#(sasl false)\n"
+        "#(lager info)\n"
     ),
 
     %% Convert
@@ -94,9 +94,9 @@ convert_test_data(Config) ->
     %% Create test data
     TestDataFile = filename:join(TestDir, "test_data.lfe"),
     test_utils:write_file(TestDataFile,
-        "(#(user \"alice\" \"alice@example.com\" admin)\n"
-        " #(user \"bob\" \"bob@example.com\" user)\n"
-        " #(user \"charlie\" \"charlie@example.com\" user))\n"
+        "#(user \"alice\" \"alice@example.com\" admin)\n"
+        "#(user \"bob\" \"bob@example.com\" user)\n"
+        "#(user \"charlie\" \"charlie@example.com\" user)\n"
     ),
 
     State = rebar_state:new(),
@@ -126,29 +126,37 @@ convert_test_data(Config) ->
 roundtrip_conversion(Config) ->
     TestDir = ?config(test_dir, Config),
 
-    %% Original Erlang data
+    %% Include a two-tuple and a sole-list term to falsify metadata stripping
+    %% and implicit list unwrapping, alongside other common Erlang data forms.
+    Latin1Atom = list_to_atom([233]),
     OriginalData = [
-        {person, "Alice", 30, developer},
-        {person, "Bob", 25, designer},
-        {company, "ACME Corp", [employee1, employee2]}
+        {}, {one}, {key, value}, {a, b, c}, {a, b, c, d},
+        [a, b, c], [], [[nested, {tuple, 1}]],
+        "string as character-list data", [955], Latin1Atom,
+        #{key => value}, <<>>, <<0, 1, 255>>, <<5:3>>,
+        {person, "Alice", 30, developer}
     ],
-
-    %% Write as Erlang terms
     ErlFile = filename:join(TestDir, "original.erl"),
-    lists:foreach(
-        fun(Term) ->
-            FormattedTerm = io_lib:format("~p.~n", [Term]),
-            file:write_file(ErlFile, FormattedTerm, [append])
-        end,
-        OriginalData
-    ),
+    ErlBytes = unicode:characters_to_binary(
+        [io_lib:format("~tp.~n", [Term]) || Term <- OriginalData]),
+    ok = file:write_file(ErlFile, ErlBytes),
 
-    %% Read back and verify
-    {ok, ReadBack} = file:consult(ErlFile),
+    LfeFile = filename:join(TestDir, "original.lfe"),
+    State = rebar_state:new(),
+    Confab = rebar_state:command_parsed_args(State, {
+        [{input, ErlFile}, {output, LfeFile}], []
+    }),
+    ?assertMatch({ok, _}, r3lfe_prv_confabulate:do(Confab)),
 
+    RtFile = filename:join(TestDir, "roundtrip.erl"),
+    Defab = rebar_state:command_parsed_args(State, {
+        [{input, LfeFile}, {output, RtFile}], []
+    }),
+    ?assertMatch({ok, _}, r3lfe_prv_defabulate:do(Defab)),
+    {ok, ReadBack} = file:consult(RtFile),
     ?assertEqual(OriginalData, ReadBack),
 
-    ct:pal("Roundtrip successful - data preserved"),
+    ct:pal("Production conversion roundtrip preserved exact terms"),
 
     ok.
 

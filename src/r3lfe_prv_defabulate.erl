@@ -31,7 +31,9 @@ init(State) ->
         {output, $o, "output", string,
          "Output Erlang file (defaults to <input>.erl)"},
         {force, $f, "force", boolean,
-         "Overwrite output file if it exists"}
+         "Overwrite output file if it exists"},
+        {unwrap_list, undefined, "unwrap-list", boolean,
+         "Unwrap one legacy list envelope"}
     ],
 
     Provider = providers:create([
@@ -61,6 +63,7 @@ do(State) ->
         InputFile = proplists:get_value(input, Opts),
         OutputFile = determine_output_file(InputFile, Opts),
         Force = proplists:get_value(force, Opts, false),
+        UnwrapList = proplists:get_value(unwrap_list, Opts, false),
 
         case InputFile of
             undefined ->
@@ -69,7 +72,7 @@ do(State) ->
                 %% Convert file
                 ?INFO("Converting ~s to ~s", [InputFile, OutputFile]),
 
-                case convert_file(InputFile, OutputFile, Force) of
+                case convert_file(InputFile, OutputFile, Force, UnwrapList) of
                     ok ->
                         ?INFO("Conversion successful!", []),
                         {ok, State};
@@ -100,8 +103,21 @@ format_error({output_exists, File}) ->
     );
 format_error({parse_error, File, Reason}) ->
     io_lib:format("Failed to parse ~s: ~p", [File, Reason]);
+format_error({unrepresentable_term, Reason}) ->
+    io_lib:format("LFE input produced a value that cannot be represented as an Erlang data term (~p)",
+                  [Reason]);
 format_error({write_error, File, Reason}) ->
     io_lib:format("Failed to write ~s: ~p", [File, Reason]);
+format_error(invalid_list_envelope) ->
+    "--unwrap-list requires exactly one proper-list form";
+format_error({input_output_alias, File}) ->
+    io_lib:format("Input and output refer to the same file: ~s", [File]);
+format_error({output_symlink, File}) ->
+    io_lib:format("Refusing to replace output symlink: ~s", [File]);
+format_error({output_not_regular, File}) ->
+    io_lib:format("Output is not a regular file: ~s", [File]);
+format_error({conversion_error, Output, Reason}) ->
+    io_lib:format("Failed to publish ~s: ~p", [Output, Reason]);
 format_error({defabulate_error, Reason}) ->
     io_lib:format("Conversion failed: ~p", [Reason]);
 format_error(Reason) ->
@@ -126,99 +142,90 @@ determine_output_file(InputFile, Opts) ->
     end.
 
 %% @doc Convert a single LFE file to Erlang format
--spec convert_file(file:filename(), file:filename(), boolean()) ->
+-spec convert_file(file:filename(), file:filename(), boolean(), boolean()) ->
     ok | {error, term()}.
-convert_file(InputFile, OutputFile, Force) ->
+convert_file(InputFile, OutputFile, Force, UnwrapList) ->
     %% Validate input exists
     case filelib:is_file(InputFile) of
         false ->
             {error, {input_not_found, InputFile}};
         true ->
-            %% Check output doesn't exist (unless force)
-            case filelib:is_file(OutputFile) andalso not Force of
-                true ->
-                    {error, {output_exists, OutputFile}};
-                false ->
-                    do_conversion(InputFile, OutputFile)
-            end
+            do_conversion(InputFile, OutputFile, Force, UnwrapList)
     end.
 
 %% @doc Perform the actual conversion
--spec do_conversion(file:filename(), file:filename()) -> ok | {error, term()}.
-do_conversion(InputFile, OutputFile) ->
+-spec do_conversion(file:filename(), file:filename(), boolean(), boolean()) ->
+    ok | {error, term()}.
+do_conversion(InputFile, OutputFile, Force, UnwrapList) ->
     ?DEBUG("Parsing LFE file: ~s", [InputFile]),
 
     %% Parse LFE file
-    case lfe_io:parse_file(InputFile) of
+    case lfe_io:read_file(InputFile) of
         {ok, Forms} ->
             ?DEBUG("Parsed ~p forms", [length(Forms)]),
 
-            %% Convert and write
-            write_erlang_file(OutputFile, Forms);
+            case output_terms(Forms, UnwrapList) of
+                {ok, Terms} ->
+                    case render_erlang(Terms) of
+                        {ok, Bytes} ->
+                            case r3lfe_conversion:write_file(
+                                   InputFile, OutputFile, Force,
+                                   fun(Device) -> file:write(Device, Bytes) end) of
+                                ok -> ok;
+                                {error, {output_exists, _} = Reason} ->
+                                    {error, Reason};
+                                {error, Reason} ->
+                                    {error, {conversion_error, OutputFile, Reason}}
+                            end;
+                        {error, Reason} -> {error, Reason}
+                    end;
+                {error, Reason} -> {error, Reason}
+            end;
 
         {error, Reason} ->
             {error, {parse_error, InputFile, Reason}}
     end.
 
-%% @doc Write forms as Erlang data
--spec write_erlang_file(file:filename(), [term()]) -> ok | {error, term()}.
-write_erlang_file(OutputFile, Forms) ->
-    try
-        %% Delete existing file if present
-        _ = file:delete(OutputFile),
+-spec output_terms([term()], boolean()) -> {ok, [term()]} | {error, term()}.
+output_terms(Forms, false) -> {ok, Forms};
+output_terms([List], true) when is_list(List) ->
+    case proper_list(List) of
+        true -> {ok, List};
+        false -> {error, invalid_list_envelope}
+    end;
+output_terms(_Forms, true) -> {error, invalid_list_envelope}.
 
-        %% Flatten and write each form
-        FlatForms = flatten_forms(Forms),
+-spec proper_list(term()) -> boolean().
+proper_list([]) -> true;
+proper_list([_ | Tail]) -> proper_list(Tail);
+proper_list(_) -> false.
 
-        lists:foreach(
-            fun(Form) ->
-                ok = append_form(OutputFile, Form)
-            end,
-            FlatForms
-        ),
-
-        ok
-    catch
-        error:Reason ->
-            {error, {write_error, OutputFile, Reason}}
+-spec render_erlang([term()]) -> {ok, binary()} | {error, term()}.
+render_erlang(Terms) ->
+    case render_terms(Terms, []) of
+        {ok, Rendered} -> {ok, iolist_to_binary(lists:reverse(Rendered))};
+        Error -> Error
     end.
 
-%% @doc Flatten forms - if the parsed result is a single list of forms,
-%% unwrap it so each element is written as a separate term
--spec flatten_forms([term()]) -> [term()].
-flatten_forms([{Form, _Line}]) when is_list(Form) ->
-    %% Single form that is a list - unwrap it
-    Form;
-flatten_forms([{Form, _Line}]) ->
-    %% Single form that is not a list - keep as is
-    [Form];
-flatten_forms([Form]) when is_list(Form) ->
-    %% Single form without line info that is a list - unwrap it
-    Form;
-flatten_forms([Form]) ->
-    %% Single form without line info - keep as is
-    [Form];
-flatten_forms(Forms) when is_list(Forms) ->
-    %% Multiple forms - strip line info
-    [case F of
-        {Form, _Line} -> Form;
-        Form -> Form
-     end || F <- Forms].
-
-%% @doc Append a single form to the output file
--spec append_form(file:filename(), term()) -> ok.
-append_form(OutputFile, {Form, _Line}) ->
-    append_form(OutputFile, Form);
-append_form(OutputFile, Form) ->
-    %% Format as Erlang term
-    FormattedTerm = io_lib:format("~p.~n", [Form]),
-
-    %% Append to file
-    case file:write_file(OutputFile, FormattedTerm, [append]) of
-        ok ->
-            ok;
-        {error, Reason} ->
-            throw({error, {write_error, OutputFile, Reason}})
+render_terms([], Acc) -> {ok, Acc};
+render_terms([Term | Rest], Acc) ->
+    Form = io_lib:format("~tp.~n", [Term]),
+    case unicode:characters_to_list(Form) of
+        Chars when is_list(Chars) ->
+            case erl_scan:string(Chars) of
+                {ok, Tokens, _EndLocation} ->
+                    case erl_parse:parse_term(Tokens) of
+                        {ok, Term} ->
+                            case unicode:characters_to_binary(Chars) of
+                                Bytes when is_binary(Bytes) ->
+                                    render_terms(Rest, [Bytes | Acc]);
+                                _ -> {error, {unrepresentable_term, invalid_unicode}}
+                            end;
+                        _ -> {error, {unrepresentable_term, not_a_literal_term}}
+                    end;
+                _ -> {error, {unrepresentable_term, invalid_erlang_syntax}}
+            end;
+        _ -> {error, {unrepresentable_term, invalid_unicode}}
     end.
 
 -spec info(string()) -> iolist().
@@ -237,8 +244,8 @@ info(Description) ->
         "~n"
         "Input Format (LFE):~n"
         "  ;; data.lfe~n"
-        "  ((tuple 'person \"Alice\" 30)~n"
-        "   (tuple 'person \"Bob\" 25))~n"
+        "  #(person \"Alice\" 30)~n"
+        "  #(person \"Bob\" 25)~n"
         "~n"
         "Output Format (Erlang):~n"
         "  %% data.erl~n"
@@ -249,14 +256,22 @@ info(Description) ->
         "  --input FILE    Input LFE file (required)~n"
         "  --output FILE   Output Erlang file (default: <input>.erl)~n"
         "  --force         Overwrite existing output file~n"
+        "  --unwrap-list   Unwrap exactly one legacy list envelope~n"
         "~n"
         "Examples:~n"
         "  rebar3 lfe defabulate --input data.lfe~n"
+        "  rebar3 lfe defabulate --input legacy.lfe --unwrap-list~n"
         "  rebar3 lfe defabulate --input data.lfe --output config.erl~n"
         "  rebar3 lfe defabulate -i data.lfe -o config.erl --force~n"
         "~n"
         "Note: Only data files are supported, not code modules.~n"
         "The input should contain LFE data structures, not function~n"
-        "definitions or module declarations.~n",
+        "definitions or module declarations. Treat input as trusted:~n"
+        "native LFE 2.2.2 reader expressions may execute while reading.~n"
+        "The converter adds no further evaluation or macro-expansion pass.~n"
+        "The default preserves each~n"
+        "top-level form as one Erlang term. --unwrap-list is only for a~n"
+        "single legacy list envelope. Replacing an output uses a new inode;~n"
+        "ownership, ACLs, xattrs and crash durability are not preserved.~n",
         [Description]
     ).

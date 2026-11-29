@@ -28,6 +28,8 @@
     confabulate_bad_erlang_file/1,
     confabulate_single_term/1,
     confabulate_atoms_and_strings/1,
+    confabulate_empty_and_replacement/1,
+    confabulate_unrepresentable_atom_preserves_output/1,
     confabulate_info_output/1
 ]).
 
@@ -51,6 +53,8 @@ all() ->
         confabulate_bad_erlang_file,
         confabulate_single_term,
         confabulate_atoms_and_strings,
+        confabulate_empty_and_replacement,
+        confabulate_unrepresentable_atom_preserves_output,
         confabulate_info_output
     ].
 
@@ -418,4 +422,41 @@ confabulate_info_output(_Config) ->
     ?assert(string:find(InfoStr, "input") =/= nomatch),
     ?assert(string:find(InfoStr, "output") =/= nomatch),
 
+    ok.
+
+confabulate_empty_and_replacement(Config) ->
+    Dir = ?config(test_dir, Config),
+    Input = filename:join(Dir, "empty.erl"),
+    Output = filename:join(Dir, "empty.lfe"),
+    ok = file:write_file(Input, <<>>),
+    State = rebar_state:command_parsed_args(rebar_state:new(), {
+        [{input, Input}, {output, Output}], []
+    }),
+    ?assertMatch({ok, _}, r3lfe_prv_confabulate:do(State)),
+    ?assertEqual({ok, <<>>}, file:read_file(Output)),
+    ok = file:write_file(Output, <<"OLD">>),
+    Force = rebar_state:command_parsed_args(rebar_state:new(), {
+        [{input, Input}, {output, Output}, {force, true}], []
+    }),
+    ?assertMatch({ok, _}, r3lfe_prv_confabulate:do(Force)),
+    ?assertEqual({ok, <<>>}, file:read_file(Output)),
+    ok.
+
+confabulate_unrepresentable_atom_preserves_output(Config) ->
+    Dir = ?config(test_dir, Config),
+    Input = filename:join(Dir, "unicode.erl"),
+    Output = filename:join(Dir, "unicode.lfe"),
+    Atom = list_to_atom([955]),
+    Source = unicode:characters_to_binary(
+               io_lib:format("~tp.~n", [Atom])),
+    ok = file:write_file(Input, Source),
+    ok = file:write_file(Output, <<"KEEP">>),
+    State = rebar_state:command_parsed_args(rebar_state:new(), {
+        [{input, Input}, {output, Output}, {force, true}], []
+    }),
+    ?assertMatch({error, _}, r3lfe_prv_confabulate:do(State)),
+    ?assertEqual({ok, <<"KEEP">>}, file:read_file(Output)),
+    {ok, Names} = file:list_dir(Dir),
+    ?assertEqual([], [N || N <- Names,
+                           lists:prefix(".rebar3_lfe-convert-", N)]),
     ok.

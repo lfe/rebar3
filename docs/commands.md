@@ -549,6 +549,15 @@ rebar3 lfe confabulate -i data.erl --force
 ```
 
 Pair with `defabulate` for roundtrip conversions between formats.
+Terms are preserved as data: a printed LFE tuple such as `#(user ...)` is
+read as a tuple. Treat input as trusted: native LFE 2.2.2 reader expressions
+may execute while reading. The converter adds no further evaluation or
+macro-expansion pass; parsing follows native reader semantics. LFE files use the
+native reader's Latin-1 byte interpretation; symbols that cannot
+be represented in that encoding fail before an output is created or replaced.
+Conversion replaces an existing regular output only after the complete result
+has been prepared. Replacement creates a new file inode; ownership, ACLs,
+xattrs, hard-link relationships and crash durability are not preserved.
 
 ### defabulate
 
@@ -568,6 +577,7 @@ rebar3 lfe defabulate --input FILE [OPTIONS]
 - `--input FILE` or `-i FILE` - Input LFE file (required)
 - `--output FILE` or `-o FILE` - Output Erlang file (default: `<input>.erl`)
 - `--force` or `-f` - Overwrite existing output file
+- `--unwrap-list` - Unwrap exactly one proper-list form for legacy envelopes
 
 **Examples:**
 ```bash
@@ -584,8 +594,8 @@ rebar3 lfe defabulate -i data.lfe --force
 **Input (LFE):**
 ```lfe
 ;; data.lfe
-(#(user "alice" "alice@example.com" 'admin)
- #(user "bob" "bob@example.com" 'user))
+#(user "alice" "alice@example.com" admin)
+#(user "bob" "bob@example.com" user)
 ```
 
 **Output (Erlang):**
@@ -594,6 +604,29 @@ rebar3 lfe defabulate -i data.lfe --force
 {user,"alice","alice@example.com",admin}.
 {user,"bob","bob@example.com",user}.
 ```
+
+By default, each top-level LFE form becomes exactly one Erlang term, including
+lists and tuples. The converter adds no evaluation or macro-expansion pass
+beyond native reading. Parsing follows the LFE 2.2.2 reader semantics. Treat
+input as trusted: native reader expressions may execute while reading. Values that cannot be
+rendered back as an Erlang literal data term are rejected before output
+allocation. To convert a legacy file
+containing one list envelope such as `(#(user alice) #(user bob))`, opt in explicitly:
+
+```bash
+rebar3 lfe defabulate --input legacy.lfe --unwrap-list
+```
+
+The option accepts exactly one proper-list form. Empty lists produce an empty
+output file; missing, multiple, non-list or improper-list forms are rejected.
+Without this option, a single list remains one nested list term.
+
+Both converters stage a complete result in an exclusive temporary file beside
+the chosen destination. The old output remains intact until publication. They
+reject input/output aliases, output symlinks and non-regular output paths even
+with `--force`. Existing permission bits are retained; replacement creates a
+new inode and does not preserve ownership, ACLs, xattrs or hard-link
+relationships. No crash-durability guarantee is made.
 
 ## Global Installation
 

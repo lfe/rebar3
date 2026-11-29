@@ -28,6 +28,12 @@
     defabulate_parse_error/1,
     defabulate_single_form_list/1,
     defabulate_single_form_nonlist/1,
+    defabulate_preserves_terms_and_shape/1,
+    defabulate_explicit_list_unwrap/1,
+    defabulate_unwrap_rejects_invalid_envelopes/1,
+    defabulate_empty_unwrapped_list/1,
+    defabulate_native_latin1_bytes/1,
+    defabulate_rejects_unrepresentable_reader_values/1,
     defabulate_info_output/1
 ]).
 
@@ -51,6 +57,12 @@ all() ->
         defabulate_parse_error,
         defabulate_single_form_list,
         defabulate_single_form_nonlist,
+        defabulate_preserves_terms_and_shape,
+        defabulate_explicit_list_unwrap,
+        defabulate_unwrap_rejects_invalid_envelopes,
+        defabulate_empty_unwrapped_list,
+        defabulate_native_latin1_bytes,
+        defabulate_rejects_unrepresentable_reader_values,
         defabulate_info_output
     ].
 
@@ -92,8 +104,8 @@ defabulate_simple_data(Config) ->
     %% Create simple LFE data file
     InputFile = filename:join(TestDir, "simple.lfe"),
     test_utils:write_file(InputFile,
-        "(#(person \"Alice\" 30)\n"
-        " #(person \"Bob\" 25))\n"
+        "#(person \"Alice\" 30)\n"
+        "#(person \"Bob\" 25)\n"
     ),
 
     %% Run confabulate
@@ -124,10 +136,10 @@ defabulate_complex_data(Config) ->
     %% Create complex LFE data
     InputFile = filename:join(TestDir, "complex.lfe"),
     test_utils:write_file(InputFile,
-        "(#(name \"Project\")\n"
-        " #(version \"1.0.0\")\n"
-        " #(deps (#(lfe \"~> 2.0\")\n"
-        "         #(cowboy \"2.9.0\"))))\n"
+        "#(name \"Project\")\n"
+        "#(version \"1.0.0\")\n"
+        "#(deps (#(lfe \"~> 2.0\")\n"
+        "        #(cowboy \"2.9.0\")))\n"
     ),
 
     State = rebar_state:new(),
@@ -263,11 +275,11 @@ defabulate_multiple_forms(Config) ->
 
     InputFile = filename:join(TestDir, "multiple.lfe"),
     test_utils:write_file(InputFile,
-        "(#(type library)\n"
-        " #(name \"mylib\")\n"
-        " #(version \"1.0.0\")\n"
-        " #(author \"Alice\")\n"
-        " #(license apache2))\n"
+        "#(type library)\n"
+        "#(name \"mylib\")\n"
+        "#(version \"1.0.0\")\n"
+        "#(author \"Alice\")\n"
+        "#(license apache2)\n"
     ),
 
     State = rebar_state:new(),
@@ -299,8 +311,8 @@ defabulate_nested_structures(Config) ->
     %% Simplified test - just verify tuples work
     InputFile = filename:join(TestDir, "nested.lfe"),
     test_utils:write_file(InputFile,
-        "(#(config database logging)\n"
-        " #(settings host port))\n"
+        "#(config database logging)\n"
+        "#(settings host port)\n"
     ),
 
     State = rebar_state:new(),
@@ -413,6 +425,120 @@ defabulate_single_form_nonlist(Config) ->
     ContentStr = binary_to_list(Content),
     ?assert(string:find(ContentStr, "simple") =/= nomatch),
 
+    ok.
+
+defabulate_preserves_terms_and_shape(Config) ->
+    Dir = ?config(test_dir, Config),
+    Input = filename:join(Dir, "shape.lfe"),
+    Output = filename:join(Dir, "shape.erl"),
+    test_utils:write_file(Input, "#(key value)\n(a b c)\n"),
+    State = rebar_state:command_parsed_args(rebar_state:new(), {
+        [{input, Input}, {output, Output}], []
+    }),
+    ?assertMatch({ok, _}, r3lfe_prv_defabulate:do(State)),
+    ?assertEqual({ok, [{key, value}, [a, b, c]]}, file:consult(Output)),
+    ok.
+
+defabulate_explicit_list_unwrap(Config) ->
+    Dir = ?config(test_dir, Config),
+    Input = filename:join(Dir, "legacy.lfe"),
+    Default = filename:join(Dir, "default.erl"),
+    Unwrapped = filename:join(Dir, "unwrapped.erl"),
+    test_utils:write_file(Input, "(#(a b) #(c d))\n"),
+    State = rebar_state:new(),
+    DefaultState = rebar_state:command_parsed_args(State, {
+        [{input, Input}, {output, Default}], []
+    }),
+    LegacyState = rebar_state:command_parsed_args(State, {
+        [{input, Input}, {output, Unwrapped}, {unwrap_list, true}], []
+    }),
+    ?assertMatch({ok, _}, r3lfe_prv_defabulate:do(DefaultState)),
+    ?assertMatch({ok, _}, r3lfe_prv_defabulate:do(LegacyState)),
+    ?assertEqual({ok, [[{a, b}, {c, d}]]}, file:consult(Default)),
+    ?assertEqual({ok, [{a, b}, {c, d}]}, file:consult(Unwrapped)),
+    ok.
+
+defabulate_unwrap_rejects_invalid_envelopes(Config) ->
+    Dir = ?config(test_dir, Config),
+    Cases = [{"empty.lfe", ""},
+             {"multiple.lfe", "a\nb\n"},
+             {"tuple.lfe", "#(a b)\n"},
+             {"scalar.lfe", "a\n"},
+             {"improper.lfe", "(a . b)\n"}],
+    lists:foreach(
+      fun({Name, Data}) ->
+          Input = filename:join(Dir, Name),
+          Output = filename:join(Dir, Name ++ ".erl"),
+          test_utils:write_file(Input, Data),
+          ok = file:write_file(Output, <<"KEEP">>),
+          State = rebar_state:command_parsed_args(rebar_state:new(), {
+              [{input, Input}, {output, Output}, {unwrap_list, true}], []
+          }),
+          ?assertMatch({error, _}, r3lfe_prv_defabulate:do(State)),
+          ?assertEqual({ok, <<"KEEP">>}, file:read_file(Output))
+      end,
+      Cases),
+    ok.
+
+defabulate_empty_unwrapped_list(Config) ->
+    Dir = ?config(test_dir, Config),
+    Input = filename:join(Dir, "empty-list.lfe"),
+    Output = filename:join(Dir, "empty-list.erl"),
+    test_utils:write_file(Input, "()\n"),
+    State = rebar_state:command_parsed_args(rebar_state:new(), {
+        [{input, Input}, {output, Output}, {unwrap_list, true}], []
+    }),
+    ?assertMatch({ok, _}, r3lfe_prv_defabulate:do(State)),
+    ?assertEqual({ok, <<>>}, file:read_file(Output)),
+    ok.
+
+defabulate_native_latin1_bytes(Config) ->
+    Dir = ?config(test_dir, Config),
+    Cases = [
+        {"latin1.lfe", <<16#E9, "\n">>, [list_to_atom([233])]},
+        {"two-bytes.lfe", <<16#C3, 16#A9, "\n">>,
+         [list_to_atom([195, 169])]}
+    ],
+    lists:foreach(
+      fun({Name, Bytes, Expected}) ->
+          Input = filename:join(Dir, Name),
+          Output = filename:join(Dir, Name ++ ".erl"),
+          ok = file:write_file(Input, Bytes),
+          State = rebar_state:command_parsed_args(rebar_state:new(), {
+              [{input, Input}, {output, Output}], []
+          }),
+          ?assertMatch({ok, _}, r3lfe_prv_defabulate:do(State)),
+          ?assertEqual({ok, Expected}, file:consult(Output))
+      end,
+      Cases),
+    ok.
+
+defabulate_rejects_unrepresentable_reader_values(Config) ->
+    Dir = ?config(test_dir, Config),
+    Cases = [
+        {"reader-pid.lfe", "#.(self)\n"},
+        {"nested-reader-pid.lfe", "#(nested #.(self))\n"},
+        {"nested-list-reader-pid.lfe", "(#.(self))\n"}
+    ],
+    lists:foreach(
+      fun({Name, Source}) ->
+          Input = filename:join(Dir, Name),
+          ExistingOutput = filename:join(Dir, Name ++ ".existing.erl"),
+          MissingOutput = filename:join(Dir, Name ++ ".missing.erl"),
+          ok = file:write_file(Input, Source),
+          ok = file:write_file(ExistingOutput, <<"KEEP">>),
+          ExistingState = rebar_state:command_parsed_args(rebar_state:new(), {
+              [{input, Input}, {output, ExistingOutput}], []
+          }),
+          ?assertMatch({error, _}, r3lfe_prv_defabulate:do(ExistingState)),
+          ?assertEqual({ok, <<"KEEP">>}, file:read_file(ExistingOutput)),
+          MissingState = rebar_state:command_parsed_args(rebar_state:new(), {
+              [{input, Input}, {output, MissingOutput}], []
+          }),
+          ?assertMatch({error, _}, r3lfe_prv_defabulate:do(MissingState)),
+          ?assertEqual({error, enoent}, file:read_file(MissingOutput))
+      end,
+      Cases),
     ok.
 
 defabulate_info_output(_Config) ->
