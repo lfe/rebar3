@@ -240,6 +240,21 @@ Compile certain files before others:
 ]}.
 ```
 
+### Header dependencies and incremental builds
+
+The scanner follows literal `include-file` and `include-lib` forms in
+executable top-level forms, `progn`, and module bodies. It follows transitive
+LFE includes and active Erlang header (`.hrl`) includes. Comments, strings,
+quoted data, and ordinary function or macro bodies do not add dependencies.
+
+Generated include names, compile-time evaluation, unknown top-level macros,
+malformed input, and unresolved includes are treated conservatively: the file
+is compiled on each invocation, and normal compiler errors are preserved.
+Successful literal closures are incrementally fresh when the recorded input
+paths and filesystem modification times are unchanged and every beam emitted
+by the compiler still exists. This timestamp-based check does not detect a
+content change that preserves the same path and modification time.
+
 ## Next Steps
 
 - Read the [Command Reference](commands.md)

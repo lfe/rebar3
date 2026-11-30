@@ -240,31 +240,71 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
     IncludeOpts = [{i, Dir} || Dir <- AllIncludeDirs],
     FinalOpts = LfeOpts ++ IncludeOpts,
 
-    %% Initialize progress
-    Progress = r3lfe_progress:init(length(OrderedFiles)),
-    r3lfe_progress:report_start(length(OrderedFiles), AppInfo),
+    ScanIncludeDirs = r3lfe_config:normalize_include_dirs(
+        AppDir, [Dir || {i, Dir} <- LfeOpts] ++ AllIncludeDirs),
 
-    %% Compile each file (we only need the File, not SrcDir, for compilation)
-    {_FinalProgress, Results} = lists:foldl(
-        fun({File, _SrcDir}, {Prog, Acc}) ->
-            Result = r3lfe_compile_worker:compile_file(File, OutDir, FinalOpts),
-            NewProg = r3lfe_progress:report_file(Prog),
-            {NewProg, [Result | Acc]}
-        end,
-        {Progress, []},
-        OrderedFiles
-    ),
+    %% The mixed path keeps its own persisted graph and label. It shares the
+    %% same scanner, snapshots and real worker outputs as the native path.
+    CacheRoot = rebar_app_info:out_dir(AppInfo),
+    DagLabel = "lfe_manual",
+    G = rebar_compiler_dag:init(CacheRoot, r3lfe_compiler_mod, DagLabel, []),
+    try
+        %% Load the owning compiler before the scanner invokes its lexer.
+        _ = r3lfe_compiler_mod:context(AppInfo),
+        SourceFiles = [File || {File, _SrcDir} <- OrderedFiles],
+        Closures = [{File, r3lfe_compiler_mod:closure_for_app(File, AppInfo, ScanIncludeDirs)}
+                    || File <- SourceFiles],
+        ok = r3lfe_compiler_mod:prepare_manual_dag(G, SourceFiles, AppInfo, ScanIncludeDirs),
+        Needed = [File || {File, Closure} <- Closures,
+                           not r3lfe_incremental:fresh(G, File, CacheRoot, Closure)],
+        Selected = [Pair || Pair = {File, _} <- OrderedFiles, lists:member(File, Needed)],
+        {FirstSelected, RestSelected} = lists:partition(
+            fun(Pair) -> lists:member(Pair, First) end,
+            Selected),
+        SelectedOrdered = FirstSelected ++ RestSelected,
 
-    r3lfe_progress:report_complete(Progress),
+        %% Progress and compilation retain the existing first-files ordering.
+        Progress = r3lfe_progress:init(length(SelectedOrdered)),
+        r3lfe_progress:report_start(length(SelectedOrdered), AppInfo),
 
-    %% Check for errors
-    Errors = [R || R <- Results, element(1, R) =:= error],
+        {_FinalProgress, Results} = lists:foldl(
+            fun({File, _SrcDir}, {Prog, Acc}) ->
+                {_, Closure} = lists:keyfind(File, 1, Closures),
+                Result0 = r3lfe_compile_worker:compile_file_tracked(File, OutDir, FinalOpts, #{}),
+                Result = case Result0 of
+                    {ok, Outputs, Warnings} ->
+                        TrackResult = case Closure of
+                            #{status := complete, snapshot := Snapshot} ->
+                                r3lfe_incremental:track_success(File, CacheRoot, Snapshot, Outputs);
+                            _ -> r3lfe_incremental:track_conservative(File, Outputs)
+                        end,
+                        case TrackResult of
+                            {ok, Tracked} ->
+                                [rebar_compiler_dag:store_artifact(G, S, T, M) || {S, T, M} <- Tracked],
+                                case Warnings of [] -> ok; _ -> {ok, Warnings} end;
+                            {error, Why} -> {error, [{File, [{0, ?MODULE, Why}]}], []}
+                        end;
+                    Error -> Error
+                end,
+                NewProg = r3lfe_progress:report_file(Prog),
+                {NewProg, [Result | Acc]}
+            end,
+            {Progress, []},
+            SelectedOrdered
+        ),
 
-    case Errors of
-        [] ->
-            ok;
-        _ ->
-            throw({error, {compilation_failed, length(Errors)}})
+        r3lfe_progress:report_complete(Progress),
+
+        Errors = [R || R <- Results, is_tuple(R), element(1, R) =:= error],
+
+        case Errors of
+            [] ->
+                ok = rebar_compiler_dag:maybe_store(G, CacheRoot, r3lfe_compiler_mod, DagLabel, []),
+                ok;
+            _ -> throw({error, {compilation_failed, length(Errors)}})
+        end
+    after
+        rebar_compiler_dag:terminate(G)
     end.
 
 %% @doc Get include directories from all dependencies

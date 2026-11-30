@@ -6,7 +6,9 @@
     context/1,
     needed_files/4,
     dependencies/3,
+    dependencies/4,
     compile/4,
+    compile_and_track/4,
     clean/2,
     format_error/1
 ]).
@@ -15,7 +17,11 @@
 -export([
     needs_compilation/3,
     source_to_target/2,
-    check_dependencies_newer/3
+    check_dependencies_newer/3,
+    prepare_manual_dag/3,
+    prepare_manual_dag/4,
+    closure_for_app/2,
+    closure_for_app/3
 ]).
 
 -include("r3lfe.hrl").
@@ -36,6 +42,7 @@ context(AppInfo) ->
     SrcDirs = r3lfe_config:get_src_dirs(AppInfo),
     IncludeDirs = r3lfe_config:get_include_dirs(AppInfo),
     OutDir = r3lfe_config:get_out_dir(AppInfo),
+    ok = ensure_lfe_compiler(OutDir),
 
     %% Get merged LFE compiler options
     LfeOpts = r3lfe_config:get_lfe_opts(AppInfo),
@@ -60,8 +67,11 @@ context(AppInfo) ->
         src_dirs => SrcDirs,
         include_dirs => IncludeDirs,
         src_ext => ?LFE_SRC_EXTENSION,
-        out_mappings => [{?BEAM_EXTENSION, OutDir}],
-        dependencies_opts => #{app_info => AppInfo}
+        out_mappings => [{?BEAM_EXTENSION, OutDir},
+                         {r3lfe_incremental:artifact_ext(),
+                          filename:join([rebar_dir:local_cache_dir(rebar_app_info:out_dir(AppInfo)), "r3lfe"])}],
+        dependencies_opts => #{app_info => AppInfo,
+                               include_dirs => compiler_include_dirs(AppInfo)}
     }.
 
 %% @doc Extract dependencies from a source file
@@ -78,12 +88,28 @@ dependencies(Source, SourceDir, IncludeDirs) ->
     AppDir = filename:dirname(SourceDir),
 
     %% Use our dependency scanner with explicit include dirs
-    Opts = #{include_dirs => IncludeDirs},
-    Deps = r3lfe_dependency_scanner:scan_file(Source, AppDir, IncludeDirs, Opts),
+    Closure = r3lfe_dependency_scanner:scan_closure(
+        Source, AppDir, IncludeDirs, #{cache => false}),
+    Deps = case maps:get(status, Closure) of
+        complete -> lists:delete(filename:absname(Source), maps:get(files, Closure));
+        conservative -> []
+    end,
 
     ?DEBUG("Found ~p dependencies for ~s", [length(Deps), Source]),
 
     Deps.
+
+dependencies(Source, _SourceDir, _IncludeDirs, #{app_info := AppInfo,
+                                                 include_dirs := ExtraDirs}) ->
+    Closure = r3lfe_dependency_scanner:scan_closure(
+        Source, rebar_app_info:dir(AppInfo), ExtraDirs, #{cache => false}),
+    case maps:get(status, Closure) of
+        complete -> lists:delete(filename:absname(Source), maps:get(files, Closure));
+        conservative -> []
+    end;
+dependencies(Source, _SourceDir, _IncludeDirs, AppInfo) ->
+    dependencies(Source, undefined, [],
+        #{app_info => AppInfo, include_dirs => compiler_include_dirs(AppInfo)}).
 
 %% @doc Determine which files need compilation
 %% This uses the DAG (Directed Acyclic Graph) built by rebar3 to determine
@@ -94,24 +120,19 @@ dependencies(Source, SourceDir, IncludeDirs) ->
     [{string(), file:filename()}],
     rebar_app_info:t()
 ) -> {{[file:filename()], term()}, {{[file:filename()], [file:filename()]}, term()}}.
-needed_files(G, FoundFiles, OutMappings, AppInfo) ->
+needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
     ?DEBUG("Checking which files need compilation...", []),
 
     %% Get first files that must be compiled before others
     FirstFiles = r3lfe_config:get_first_files(AppInfo),
 
-    %% Use the DAG to determine which files need compilation
-    %% A file needs compilation if:
-    %% 1. Its .beam doesn't exist
-    %% 2. Its source is newer than .beam
-    %% 3. Any of its dependencies (headers) are newer than .beam
-
-    NeededFiles = lists:filter(
-        fun(Source) ->
-            needs_compilation(G, Source, OutMappings)
-        end,
-        FoundFiles
-    ),
+    CacheRoot = rebar_app_info:out_dir(AppInfo),
+    Closures = [{Source, closure_for_app(Source, AppInfo)} || Source <- FoundFiles],
+    ok = prepare_manual_dag(G, FoundFiles, AppInfo),
+    NeededFiles = [Source || {Source, Closure} <- Closures,
+                             not r3lfe_incremental:fresh(G, Source, CacheRoot, Closure)],
+    SnapshotOpts = [{r3lfe_snapshot, Source, Closure} ||
+                    {Source, Closure} <- Closures],
 
     ?DEBUG("Files needing compilation: ~p", [length(NeededFiles)]),
 
@@ -124,14 +145,24 @@ needed_files(G, FoundFiles, OutMappings, AppInfo) ->
     %% Return format: {{Sequential, Opts}, {{Sequential, Parallel}, Opts}}
     %% FirstNeeded must be compiled sequentially first
     %% RestNeeded can potentially be compiled in parallel (Phase 3)
-    {{FirstNeeded, []}, {{[], RestNeeded}, []}}.
+    {{FirstNeeded, SnapshotOpts}, {{[], RestNeeded}, SnapshotOpts}}.
 
 %% @doc Compile a source file
 %% This is called by rebar3 for each file that needs compilation
 -spec compile(file:filename(), [{string(), file:filename()}],
               rebar_dict:t(), list()) ->
     ok | {ok, [string()]} | {error, [string()], [string()]}.
-compile(Source, OutMappings, _Dict, Opts) ->
+compile(Source, OutMappings, Dict, Opts) ->
+    case compile_tracked(Source, OutMappings, Dict, Opts) of
+        {ok, _Tracked, []} -> ok;
+        {ok, _Tracked, Warnings} -> {ok, Warnings};
+        {error, Errors, Warnings} -> {error, Errors, Warnings}
+    end.
+
+compile_and_track(Source, OutMappings, Dict, Opts) ->
+    compile_tracked(Source, OutMappings, Dict, Opts).
+
+compile_tracked(Source, OutMappings, _Dict, Opts) ->
     %% Extract output directory from mappings
     OutDir = case OutMappings of
         [{_Ext, Dir} | _] -> Dir;
@@ -203,18 +234,32 @@ compile(Source, OutMappings, _Dict, Opts) ->
     ?DEBUG("Compiling ~s with options: ~p", [Source, FinalOpts]),
 
     %% Compile the file
-    case r3lfe_compile_worker:compile_file(Source, OutDir, FinalOpts) of
-        ok ->
-            %% Save options hash for future checks (use BaseLfeOpts without include dirs)
-            r3lfe_compile_opts:save_opts_hash(Source, BaseLfeOpts),
-            ok;
-
-        {ok, Warnings} ->
-            %% Format warnings as strings for rebar3
-            r3lfe_compile_opts:save_opts_hash(Source, BaseLfeOpts),
-            WarningStrs = format_diagnostics(Warnings),
-            {ok, WarningStrs};
-
+    case r3lfe_compile_worker:compile_file_tracked(Source, OutDir, FinalOpts, #{}) of
+        {ok, Outputs, Warnings} ->
+            Closure = closure_for(Source, AppInfo, Opts),
+            case Closure of
+                #{status := complete, snapshot := Snapshot} ->
+                    CacheRoot = case AppInfo of
+                        undefined -> filename:dirname(OutDir);
+                        _ -> rebar_app_info:out_dir(AppInfo)
+                    end,
+                    case r3lfe_incremental:track_success(Source, CacheRoot, Snapshot, Outputs) of
+                        {ok, Tracked} ->
+                            %% Retained only for legacy API compatibility; freshness
+                            %% is derived from the native graph and input snapshots.
+                            r3lfe_compile_opts:save_opts_hash(Source, BaseLfeOpts),
+                            case Warnings of
+                                [] -> {ok, Tracked, []};
+                                _ -> {ok, Tracked, format_diagnostics(Warnings)}
+                            end;
+                        {error, Reason} ->
+                            {error, [{Source, [{0, ?MODULE, Reason}]}], []}
+                    end;
+                #{status := conservative} ->
+                    {ok, Tracked} = r3lfe_incremental:track_conservative(Source, Outputs),
+                    {ok, Tracked, format_diagnostics(Warnings)};
+                _ -> {error, [{Source, [{0, ?MODULE, unresolved_include}]}], []}
+            end;
         {error, Errors, Warnings} ->
             %% Format both errors and warnings
             ErrorStrs = format_diagnostics(Errors),
@@ -222,27 +267,95 @@ compile(Source, OutMappings, _Dict, Opts) ->
             {error, ErrorStrs, WarningStrs}
     end.
 
+closure_for(Source, undefined, Opts) ->
+    case lists:keyfind(Source, 2, Opts) of
+        {r3lfe_snapshot, Source, Closure} -> Closure;
+        false ->
+            AppDir = filename:dirname(filename:dirname(filename:absname(Source))),
+            r3lfe_dependency_scanner:scan_closure(Source, AppDir,
+                [filename:join(AppDir, "include"), AppDir, filename:dirname(AppDir)], #{cache => false})
+    end;
+closure_for(Source, AppInfo, Opts) ->
+    case lists:keyfind(Source, 2, Opts) of
+        {r3lfe_snapshot, Source, Closure} -> Closure;
+        false -> r3lfe_dependency_scanner:scan_closure(Source,
+            rebar_app_info:dir(AppInfo), compiler_include_dirs(AppInfo), #{cache => false})
+    end.
+
+closure_for_app(Source, AppInfo) ->
+    closure_for_app(Source, AppInfo, compiler_include_dirs(AppInfo)).
+closure_for_app(Source, AppInfo, IncludeDirs) ->
+    r3lfe_dependency_scanner:scan_closure(Source,
+        rebar_app_info:dir(AppInfo), IncludeDirs, #{cache => false}).
+
+prepare_manual_dag(G, Sources, AppInfo) ->
+    prepare_manual_dag(G, Sources, AppInfo, compiler_include_dirs(AppInfo)).
+prepare_manual_dag(G, Sources, AppInfo, IncludeDirs) ->
+    [reset_source_label(G, Source) || Source <- Sources],
+    digraph:add_vertex(G, '$r3_dirty_bit', true),
+    AppDir = rebar_app_info:dir(AppInfo),
+    Ctx = context(AppInfo),
+    InDirs = maps:get(src_dirs, Ctx) ++ maps:get(include_dirs, Ctx),
+    DepOpts = #{app_info => AppInfo, include_dirs => IncludeDirs},
+    ok = rebar_compiler_dag:populate_sources(G, ?MODULE, InDirs, Sources, DepOpts),
+    refresh_lfe_headers(G, Sources),
+    ok = rebar_compiler_dag:populate_deps(
+        G, ?LFE_SRC_EXTENSION,
+        [?BEAM_EXTENSION, r3lfe_incremental:artifact_ext()]),
+    rebar_compiler_dag:propagate_stamps(G).
+
+compiler_include_dirs(AppInfo) ->
+    AppDir = rebar_app_info:dir(AppInfo),
+    Direct = [Dir || {i, Dir} <- r3lfe_config:get_lfe_opts(AppInfo)],
+    r3lfe_config:normalize_include_dirs(AppDir,
+        Direct ++ r3lfe_config:get_include_dirs(AppInfo) ++ [filename:dirname(AppDir)]).
+
+reset_source_label(G, Source) ->
+    case digraph:vertex(G, Source) of
+        false -> ok;
+        {_Vertex, _Label} -> digraph:add_vertex(G, Source, 0), ok
+    end.
+
+refresh_lfe_headers(G, Sources) ->
+    SourceSet = sets:from_list([filename:absname(S) || S <- Sources]),
+    lists:foreach(fun(Path) ->
+        case {filename:extension(Path), sets:is_element(filename:absname(Path), SourceSet),
+              digraph:vertex(G, Path), filelib:last_modified(Path)} of
+            {?LFE_SRC_EXTENSION, false, {Path, Old}, 0} when Old =/= 0 ->
+                digraph:add_vertex(G, Path, 0), digraph:add_vertex(G, '$r3_dirty_bit', true);
+            {?LFE_SRC_EXTENSION, false, {Path, Old}, Modified} when Modified =/= 0, Old =/= Modified ->
+                digraph:add_vertex(G, Path, Modified), digraph:add_vertex(G, '$r3_dirty_bit', true);
+            _ -> ok
+        end
+    end, digraph:vertices(G)),
+    ok.
+
 %% @doc Clean compiled files
 %% NOTE: Files parameter contains SOURCE files (.lfe), but we need to delete
 %% the corresponding compiled .beam files, not the sources!
 -spec clean([file:filename()], rebar_app_info:t()) -> ok.
 clean(Files, AppInfo) ->
     OutDir = r3lfe_config:get_out_dir(AppInfo),
+    CacheRoot = rebar_app_info:out_dir(AppInfo),
     lists:foreach(
         fun(SourceFile) ->
             %% Convert source file to corresponding beam file
             BaseName = filename:basename(SourceFile, ?LFE_SRC_EXTENSION),
             BeamFile = filename:join(OutDir, BaseName ++ ?BEAM_EXTENSION),
 
-            case file:delete(BeamFile) of
-                ok ->
-                    ?DEBUG("Deleted: ~s", [BeamFile]),
+            case r3lfe_incremental:clean_source(SourceFile, CacheRoot) of
+                {ok, Outputs} ->
+                    ?DEBUG("Deleted tracked outputs for ~s: ~p", [SourceFile, Outputs]),
                     ok;
-                {error, enoent} ->
-                    %% Beam file doesn't exist, nothing to clean
-                    ok;
+                not_found ->
+                    case file:delete(BeamFile) of
+                        ok -> ?DEBUG("Deleted: ~s", [BeamFile]), ok;
+                        {error, enoent} -> ok;
+                        {error, Reason} -> ?WARN("Failed to delete ~s: ~p", [BeamFile, Reason])
+                    end;
                 {error, Reason} ->
-                    ?WARN("Failed to delete ~s: ~p", [BeamFile, Reason])
+                    ?WARN("Could not trust completion record for ~s: ~p", [SourceFile, Reason]),
+                    ok
             end
         end,
         Files
@@ -417,12 +530,12 @@ ensure_lfe_compiler(OutDir) ->
                             ok;
                         {error, Why} ->
                             ?ERROR("Cannot load lfe_comp from ~s: ~p", [Dir, Why]),
-                            ok
+                            {error, {cannot_load_lfe_comp, Why}}
                     end;
                 [] ->
                     ?ERROR("LFE compiler (lfe_comp) not found; searched: ~p",
                            [Candidates]),
-                    ok
+                    {error, {lfe_comp_not_found, Candidates}}
             end
     end.
 

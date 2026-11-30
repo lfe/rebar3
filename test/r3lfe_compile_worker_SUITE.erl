@@ -24,6 +24,8 @@
     compile_with_warnings/1,
     compile_alternative_format/1,
     compile_file_errors_format/1,
+    compile_file_tracked_outputs/1,
+    compile_file_tracked_zero_modules/1,
     build_compiler_opts_removes_conflicts/1,
     build_compiler_opts_preserves_repeated_options/1,
     option_key_extraction/1,
@@ -50,6 +52,8 @@ all() ->
         compile_with_warnings,
         compile_alternative_format,
         compile_file_errors_format,
+        compile_file_tracked_outputs,
+        compile_file_tracked_zero_modules,
         build_compiler_opts_removes_conflicts,
         build_compiler_opts_preserves_repeated_options,
         option_key_extraction,
@@ -263,6 +267,25 @@ compile_file_errors_format(Config) ->
     %% Should handle error format
     ?assertMatch({error, _, _}, Result),
 
+    ok.
+
+compile_file_tracked_outputs(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Source = filename:join(TestDir, "tracked.lfe"),
+    OutDir = filename:join(TestDir, "ebin"),
+    test_utils:write_file(Source, "(defmodule tracked)\n(defun value () 'ok)\n"),
+    ok = filelib:ensure_dir(filename:join(OutDir, "dummy")),
+    {ok, Outputs, []} = r3lfe_compile_worker:compile_file_tracked(Source, OutDir, [], #{}),
+    ?assertEqual([filename:join(OutDir, "tracked.beam")], Outputs),
+    ok.
+
+compile_file_tracked_zero_modules(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Source = filename:join(TestDir, "local.lfe"),
+    OutDir = filename:join(TestDir, "ebin"),
+    test_utils:write_file(Source, "(defmacro local-helper () 'ok)\n"),
+    ok = filelib:ensure_dir(filename:join(OutDir, "dummy")),
+    {ok, [], []} = r3lfe_compile_worker:compile_file_tracked(Source, OutDir, [], #{}),
     ok.
 
 build_compiler_opts_removes_conflicts(_Config) ->

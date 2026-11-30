@@ -1,264 +1,249 @@
 -module(r3lfe_dependency_scanner).
 
-%% API exports
--export([
-    scan_file/2,
-    scan_file/3,
-    scan_file/4,
-    scan_content/1,
-    resolve_include/2,
-    resolve_include/3
-]).
-
-%% For testing
--export([
-    parse_include_forms/1,
-    extract_include_path/1,
-    classify_include/1
-]).
+-export([scan_file/2, scan_file/3, scan_file/4, scan_content/1,
+         scan_closure/4, resolve_include/2, resolve_include/3]).
+-export([parse_include_forms/1, extract_include_path/1, classify_include/1]).
 
 -include("r3lfe.hrl").
 
 -type include_type() :: include_file | include_lib.
 -type include_form() :: {include_type(), string()}.
-
 -export_type([include_type/0, include_form/0]).
 
-%%====================================================================
-%% API functions
-%%====================================================================
-
-%% @doc Scan an LFE source file for dependencies
-%% Returns list of absolute paths to header files this source depends on
--spec scan_file(file:filename(), rebar_app_info:t()) -> [file:filename()].
-scan_file(SourceFile, AppInfo) ->
-    scan_file(SourceFile, AppInfo, #{}).
-
-%% @doc Scan with options
-%% Options:
-%%   - cache => true/false (future: cache parsed results)
-%%   - include_dirs => [Dir] (additional include directories)
--spec scan_file(file:filename(), rebar_app_info:t(), map()) -> [file:filename()].
-scan_file(SourceFile, AppInfo, Opts) when is_map(Opts) ->
-    %% Extract AppDir and IncludeDirs from AppInfo
+%% Compatibility APIs retain their historical list return. Production build
+%% decisions use scan_closure/4 so uncertainty cannot be mistaken for [] .
+scan_file(Source, AppInfo) -> scan_file(Source, AppInfo, #{}).
+scan_file(Source, AppInfo, Opts) when is_map(Opts) ->
     AppDir = rebar_app_info:dir(AppInfo),
-    IncludeDirs = maps:get(include_dirs, Opts,
-                           r3lfe_config:get_include_dirs(AppInfo)),
+    Roots = maps:get(include_dirs, Opts, r3lfe_config:get_include_dirs(AppInfo)),
+    #{files := Files} = scan_closure(Source, AppDir, Roots, Opts#{app_info => AppInfo}),
+    lists:delete(filename:absname(Source), Files).
+scan_file(Source, AppDir, Roots, Opts) ->
+    #{files := Files} = scan_closure(Source, AppDir, Roots, Opts),
+    lists:delete(filename:absname(Source), Files).
 
-    %% Call common helper
-    do_scan_file(SourceFile, AppDir, IncludeDirs, Opts).
+%% @doc Return the literal transitive header closure for one source.
+%% `conservative' means compilation is required on every invocation; it is
+%% returned for reader-evaluation syntax, malformed input, unresolved or
+%% generated includes, unsupported top-level macros, and include cycles.
+%% Search order follows current directory, original source directory, then the
+%% supplied effective compiler include roots. Snapshots use path and mtime.
+-spec scan_closure(file:filename(), file:filename(), [file:filename()], map()) ->
+    #{status := complete | conservative,
+      files := [file:filename()], snapshot := [{file:filename(), term()}]}.
+scan_closure(Source, AppDir, IncludeDirs, Opts) ->
+    SourceAbs = filename:absname(Source),
+    SourceDir = filename:dirname(SourceAbs),
+    NativeDirs = maps:get(native_include_dirs, Opts, []),
+    Search = unique_paths([".", SourceDir] ++ IncludeDirs ++ NativeDirs),
+    State0 = #{app_dir => filename:absname(AppDir), search => Search,
+               original_dir => SourceDir, seen => sets:new(), active => sets:new(), files => [],
+               status => complete},
+    State1 = scan_one(SourceAbs, State0),
+    Files = lists:reverse(maps:get(files, State1)),
+    #{status => maps:get(status, State1), files => Files,
+      snapshot => snapshot(Files)}.
 
-%% @doc Scan file with explicit app directory and include directories
-%% This variant doesn't require an AppInfo record
--spec scan_file(file:filename(), file:filename(), [file:filename()], map()) ->
-    [file:filename()].
-scan_file(SourceFile, AppDir, IncludeDirs, Opts) ->
-    %% Call common helper
-    do_scan_file(SourceFile, AppDir, IncludeDirs, Opts).
+scan_content(Content) when is_list(Content) ->
+    case safe_forms(Content) of
+        {ok, Forms} -> lists:append([literal_includes(Form) || Form <- Forms]);
+        _ -> []
+    end.
 
-%% @doc Scan content string for include forms
--spec scan_content(string()) -> [include_form()].
-scan_content(Content) ->
-    Forms = parse_include_forms(Content),
-    lists:filtermap(
-        fun(RawForm) ->
-            case extract_include_path(RawForm) of
-                {ok, Type, Path} -> {true, {Type, Path}};
-                error -> false
-            end
-        end,
-        Forms
-    ).
-
-%% @doc Resolve an include form to an absolute path
--spec resolve_include(include_form(), file:filename()) ->
-    {ok, file:filename()} | {error, term()}.
 resolve_include(Form, AppDir) ->
-    IncludeDir = filename:join(AppDir, ?DEFAULT_INCLUDE_DIR),
-    resolve_include(Form, AppDir, [IncludeDir]).
-
--spec resolve_include(include_form(), file:filename(), [file:filename()]) ->
-    {ok, file:filename()} | {error, term()}.
+    resolve_include(Form, AppDir, [filename:join(AppDir, ?DEFAULT_INCLUDE_DIR)]).
 resolve_include({include_file, Path}, AppDir, IncludeDirs) ->
-    resolve_include_file(Path, AppDir, IncludeDirs);
+    resolve(Path, [filename:absname(D) || D <- IncludeDirs] ++ [filename:absname(AppDir)], undefined);
 resolve_include({include_lib, Path}, AppDir, IncludeDirs) ->
-    %% Path-first search (mirrors lfe_macro_include:lib/3 and epp):
-    %% try the include dirs and the parent of the app dir before
-    %% falling back to code:lib_dir/1, so self-references resolve
-    %% before the app is staged in _build.
-    SearchDirs = IncludeDirs ++ [filename:dirname(AppDir)],
-    Candidates = [filename:join(Dir, Path) || Dir <- SearchDirs],
-    case find_existing_file(Candidates) of
-        {ok, Found} -> {ok, filename:absname(Found)};
-        error -> resolve_include_lib(Path)
-    end.
+    resolve(Path, [filename:absname(D) || D <- IncludeDirs] ++
+                  [filename:dirname(filename:absname(AppDir))], lib).
 
-%%====================================================================
-%% Internal functions - Scanning
-%%====================================================================
-
-%% @doc Core scanning implementation used by all scan_file variants
-%% This function contains the actual logic for scanning files and resolving dependencies
--spec do_scan_file(file:filename(), file:filename(), [file:filename()], map()) ->
-    [file:filename()].
-do_scan_file(SourceFile, AppDir, IncludeDirs, Opts) ->
-    UseCache = maps:get(cache, Opts, true),
-
-    %% Check cache first
-    case UseCache andalso r3lfe_dep_cache:get(SourceFile) of
-        {ok, CachedDeps, _Time} ->
-            ?DEBUG("Using cached dependencies for ~s", [SourceFile]),
-            CachedDeps;
-        _ ->
-            %% Cache miss or disabled, scan the file
-            case file:read_file(SourceFile) of
-                {ok, Binary} ->
-                    Content = binary_to_list(Binary),
-                    IncludeForms = scan_content(Content),
-
-                    %% Resolve each include form to an absolute path
-                    ResolvedPaths = lists:filtermap(
-                        fun(Form) ->
-                            case resolve_include(Form, AppDir, IncludeDirs) of
-                                {ok, Path} -> {true, Path};
-                                {error, Reason} ->
-                                    ?WARN("Could not resolve include in ~s: ~p",
-                                          [SourceFile, Reason]),
-                                    false
-                            end
-                        end,
-                        IncludeForms
-                    ),
-
-                    Result = lists:usort(ResolvedPaths),
-
-                    %% Cache the result
-                    UseCache andalso r3lfe_dep_cache:put(SourceFile, Result),
-
-                    Result;
-
-                {error, Reason} ->
-                    ?ERROR("Failed to read ~s: ~p", [SourceFile, Reason]),
-                    []
-            end
-    end.
-
-%%====================================================================
-%% Internal functions - Parsing
-%%====================================================================
-
-%% @doc Parse LFE content for include forms
-%% Matches: (include-file "path") and (include-lib "app/path")
--spec parse_include_forms(string()) -> [string()].
 parse_include_forms(Content) ->
-    %% Regular expression to match include forms
-    %% Captures the entire form: (include-file "...") or (include-lib "...")
-    Pattern = "\\(include-(?:file|lib)\\s+\"[^\"]+\"\\)",
-
-    case re:run(Content, Pattern, [global, {capture, all, list}]) of
-        {match, Matches} ->
-            %% Matches is [[FullMatch], [FullMatch], ...]
-            [Match || [Match] <- Matches];
-        nomatch ->
-            []
+    case safe_forms(Content) of
+        {ok, Forms} -> [lfe_io:print1(F) || Form <- Forms, F <- literal_forms(Form)];
+        _ -> []
     end.
-
-%% @doc Extract include type and path from a matched form
--spec extract_include_path(string()) -> {ok, include_type(), string()} | error.
 extract_include_path(Form) ->
-    %% Form looks like: (include-file "path/to/file.lfe")
-    %% or: (include-lib "app/include/file.lfe")
-
-    %% Extract the type and path
-    TypePattern = "\\(include-(file|lib)\\s+\"([^\"]+)\"\\)",
-
-    case re:run(Form, TypePattern, [{capture, all_but_first, list}]) of
-        {match, ["file", Path]} ->
-            {ok, include_file, Path};
-        {match, ["lib", Path]} ->
-            {ok, include_lib, Path};
-        _ ->
-            error
+    case safe_forms(Form) of
+        {ok, [Parsed]} ->
+            case literal_include(Parsed) of
+                none -> error;
+                {Type, Path} -> {ok, Type, Path}
+            end;
+        _ -> error
     end.
-
-%% @doc Classify an include path (for diagnostics/logging)
--spec classify_include(string()) -> include_type().
 classify_include(Path) ->
     case string:find(Path, "/") of
         nomatch -> include_file;
-        _ ->
-            %% If it looks like "app/..." it's probably include-lib
-            case re:run(Path, "^[a-z_]+/", [{capture, none}]) of
-                match -> include_lib;
-                nomatch -> include_file
+        _ -> case re:run(Path, "^[a-z_]+/", [{capture, none}]) of match -> include_lib; nomatch -> include_file end
+    end.
+
+%% lfe_parse reductions 6 and 14 evaluate #. and #B() during parsing. Check
+%% the complete token stream before making any call to the parser.
+safe_forms(Content) ->
+    case lfe_scan:string(Content) of
+        {ok, Tokens, _} ->
+            case tokens_safe(Tokens) of
+                true -> parse_forms(Tokens, []);
+                false -> {error, reader_evaluation}
+            end;
+        Error -> {error, {scan, Error}}
+    end.
+token_type(T) when is_tuple(T), tuple_size(T) >= 1 -> element(1, T);
+token_type(_) -> undefined.
+tokens_safe(Tokens) ->
+    not lists:any(fun(T) -> token_type(T) =:= '#.' orelse token_type(T) =:= '#B(' end, Tokens).
+parse_forms([], Acc) -> {ok, lists:reverse(Acc)};
+parse_forms(Tokens, Acc) ->
+    case lfe_parse:form(Tokens) of
+        {ok, _Line, Form, Rest} when Rest =/= Tokens -> parse_forms(Rest, [Form | Acc]);
+        {more, _} -> {error, incomplete_form};
+        {error, Why, _} -> {error, {parse, Why}};
+        Other -> {error, {unexpected_parser_result, Other}}
+    end.
+
+literal_includes(Form) -> [I || F <- literal_forms(Form), I <- maybe_include(F)].
+literal_forms(['progn' | Forms]) -> lists:append([literal_forms(F) || F <- Forms]);
+literal_forms([Head | _]) when Head =:= 'quote'; Head =:= 'backquote' -> [];
+literal_forms(['include-file', _] = Form) -> [Form];
+literal_forms(['include-lib', _] = Form) -> [Form];
+literal_forms([Head | Tail]) when Head =:= 'defmodule' ->
+    lists:append([literal_forms(F) || F <- module_forms(Tail)]);
+literal_forms(_) -> [].
+module_forms([Name | Forms]) when is_atom(Name) -> Forms;
+module_forms(Forms) -> Forms.
+maybe_include(Form) -> case literal_include(Form) of none -> []; I -> [I] end.
+literal_include(['include-file', Path]) when is_list(Path) -> {include_file, Path};
+literal_include(['include-lib', Path]) when is_list(Path) -> {include_lib, Path};
+literal_include(_) -> none.
+
+scan_one(Path, State0) ->
+    Abs = filename:absname(Path),
+    case sets:is_element(Abs, maps:get(active, State0, sets:new())) of
+        true -> conservative(State0);
+        false ->
+            case sets:is_element(Abs, maps:get(seen, State0)) of
+                true -> State0;
+                false ->
+                    State1 = State0#{seen := sets:add_element(Abs, maps:get(seen, State0)),
+                                     active := sets:add_element(Abs, maps:get(active, State0, sets:new())),
+                                     files := [Abs | maps:get(files, State0)]},
+                    State2 = case filename:extension(Abs) of
+                        ".hrl" -> scan_hrl(Abs, State1);
+                        _ -> scan_lfe(Abs, State1)
+                    end,
+                    State2#{active := sets:del_element(Abs, maps:get(active, State2))}
             end
     end.
 
-%%====================================================================
-%% Internal functions - Resolution
-%%====================================================================
-
-%% @doc Resolve an include-file path
-%% Searches in:
-%% 1. Include directories (in order)
-%% 2. Relative to app directory
-%% 3. As absolute path (if given)
--spec resolve_include_file(string(), file:filename(), [file:filename()]) ->
-    {ok, file:filename()} | {error, not_found}.
-resolve_include_file(Path, AppDir, IncludeDirs) ->
-    %% Build list of candidate paths to check
-    %% Note: Use lists:append, not lists:flatten, to avoid flattening strings
-    IncludeCandidates = [filename:join(IncDir, Path) || IncDir <- IncludeDirs],
-    AppCandidates = [filename:join(AppDir, Path)],
-    AbsoluteCandidates = [Path],
-
-    AllCandidates = IncludeCandidates ++ AppCandidates ++ AbsoluteCandidates,
-
-    case find_existing_file(AllCandidates) of
-        {ok, Found} ->
-            {ok, filename:absname(Found)};
-        error ->
-            ?DEBUG("Could not find include-file: ~s", [Path]),
-            ?DEBUG("Searched in: ~p", [AllCandidates]),
-            {error, not_found}
-    end.
-
-%% @doc Resolve an include-lib path
-%% Format: "app/include/file.lfe" or "app/path/to/file.lfe"
-%% Resolves using code:lib_dir/1
--spec resolve_include_lib(string()) -> {ok, file:filename()} | {error, term()}.
-resolve_include_lib(Path) ->
-    case string:split(Path, "/", leading) of
-        [AppName, RestPath] ->
-            %% Convert app name string to atom
-            %% Use list_to_atom (not list_to_existing_atom) because dependency
-            %% applications may not be loaded yet during compilation
-            AppAtom = list_to_atom(AppName),
-            case code:lib_dir(AppAtom) of
-                {error, bad_name} ->
-                    ?DEBUG("Application not found: ~s", [AppName]),
-                    {error, {app_not_found, AppName}};
-                AppDir ->
-                    FullPath = filename:join(AppDir, RestPath),
-                    case filelib:is_file(FullPath) of
-                        true ->
-                            {ok, filename:absname(FullPath)};
-                        false ->
-                            ?DEBUG("File not found: ~s", [FullPath]),
-                            {error, not_found}
+scan_lfe(Path, State) ->
+    case token_file(Path) of
+        {ok, Tokens} ->
+            case tokens_safe(Tokens) of
+                false -> conservative(State);
+                true ->
+                    case parse_forms(Tokens, []) of
+                        {ok, Forms} -> scan_forms(Forms, State);
+                        _ -> conservative(State)
                     end
             end;
-        _ ->
-            ?ERROR("Invalid include-lib path format: ~s", [Path]),
-            {error, invalid_format}
+        _ -> conservative(State)
+    end.
+token_file(Path) ->
+    case file:open(Path, [read]) of
+        {ok, Fd} ->
+            try
+                case io:request(Fd, {get_until, unicode, '', lfe_scan, tokens, [1]}) of
+                    {ok, Tokens, _} -> {ok, Tokens};
+                    Error -> {error, Error}
+                end
+            catch Class:Reason -> {error, {Class, Reason}}
+            after file:close(Fd) end;
+        Error -> Error
     end.
 
-%% @doc Find the first existing file in a list of candidates
--spec find_existing_file([file:filename()]) -> {ok, file:filename()} | error.
-find_existing_file([]) ->
-    error;
-find_existing_file([Path | Rest]) ->
-    case filelib:is_file(Path) of
-        true -> {ok, Path};
-        false -> find_existing_file(Rest)
+scan_forms([], State) -> State;
+scan_forms([Form | Rest], State0) ->
+    case scan_form(Form, State0) of
+        {ok, State1} -> scan_forms(Rest, State1);
+        conservative -> conservative(State0)
     end.
+scan_form(['progn' | Forms], State) -> scan_nested(Forms, State);
+scan_form(['include-file', Path], State) when is_list(Path) -> include({include_file, Path}, State);
+scan_form(['include-lib', Path], State) when is_list(Path) -> include({include_lib, Path}, State);
+scan_form([Head | _], State) when Head =:= 'quote'; Head =:= 'backquote' -> {ok, State};
+scan_form([Head | _] = Form, State) when Head =:= 'defmodule' -> scan_nested(module_forms(tl(Form)), State);
+scan_form([Head | _], State) when Head =:= 'defun'; Head =:= 'defmacro'; Head =:= 'defsyntax';
+                                  Head =:= 'defrecord'; Head =:= 'deftype'; Head =:= 'defspec' -> {ok, State};
+scan_form([Head | _], _State) when Head =:= 'eval-when-compile' -> conservative;
+scan_form(Form, State) ->
+    case is_known_top_level(Form) of true -> {ok, State}; false -> conservative end.
+scan_nested([], State) -> {ok, State};
+scan_nested([Form | Rest], State0) ->
+    case scan_form(Form, State0) of
+        {ok, State1} -> scan_nested(Rest, State1);
+        conservative -> conservative
+    end.
+is_known_top_level([Head | _]) when Head =:= 'defmodule'; Head =:= 'defun'; Head =:= 'defmacro';
+                                        Head =:= 'defrecord'; Head =:= 'deftype'; Head =:= 'defspec';
+                                        Head =:= 'defsyntax'; Head =:= 'include-file'; Head =:= 'include-lib';
+                                        Head =:= 'progn'; Head =:= 'export'; Head =:= 'export-type';
+                                        Head =:= 'import'; Head =:= 'behaviour'; Head =:= 'behavior';
+                                        Head =:= 'compile'; Head =:= 'on_load'; Head =:= 'doc';
+                                        Head =:= 'type'; Head =:= 'opaque'; Head =:= 'record';
+                                        Head =:= 'attribute'; Head =:= 'module'; Head =:= 'author' -> true;
+is_known_top_level(_) -> false.
+
+include(Form, State0) ->
+    case resolve_form(Form, State0) of
+        {ok, Path} -> {ok, scan_one(Path, State0)};
+        error -> conservative
+    end.
+resolve_form({include_file, Name}, State) -> resolve(Name, maps:get(search, State), undefined);
+resolve_form({include_lib, Name}, State) -> resolve(Name, maps:get(search, State), lib).
+resolve(Name, Search, Lib) ->
+    Candidates = [candidate(D, Name) || D <- Search],
+    case first_file(Candidates) of
+        {ok, P} -> {ok, filename:absname(P)};
+        error when Lib =:= lib -> resolve_lib(Name);
+        error -> error
+    end.
+candidate(Dir, Name) -> case filename:pathtype(Name) of absolute -> Name; _ -> filename:join(Dir, Name) end.
+first_file([]) -> error;
+first_file([P | Ps]) -> case filelib:is_regular(P) of true -> {ok, P}; false -> first_file(Ps) end.
+resolve_lib(Name) ->
+    case filename:split(Name) of
+        [App | Parts] ->
+            try code:lib_dir(list_to_atom(App)) of
+                Dir when is_list(Dir) ->
+                    Path = filename:join([Dir | Parts]),
+                    case filelib:is_regular(Path) of true -> {ok, filename:absname(Path)}; false -> error end;
+                _ -> error
+            catch _:_ -> error end;
+        _ -> error
+    end.
+
+scan_hrl(Path, State) ->
+    try epp:parse_file(Path, [], []) of
+        {ok, Forms} ->
+            case [E || {error, E} <- Forms] of
+                [] ->
+                    Includes = [filename:absname(File) || {attribute, _, file, {File, _}} <- Forms,
+                                  filename:absname(File) =/= Path],
+                    scan_includes(Includes, State);
+                _ -> conservative(State)
+            end;
+        _ -> conservative(State)
+    catch _:_ -> conservative(State) end.
+scan_includes([], State) -> State;
+scan_includes([Path | Rest], State0) -> scan_includes(Rest, scan_one(Path, State0)).
+conservative(State) -> State#{status := conservative}.
+unique_paths(Paths) -> unique_paths(Paths, sets:new(), []).
+unique_paths([], _Seen, Acc) -> lists:reverse(Acc);
+unique_paths([Path | Rest], Seen, Acc) ->
+    Abs = filename:absname(Path),
+    case sets:is_element(Abs, Seen) of
+        true -> unique_paths(Rest, Seen, Acc);
+        false -> unique_paths(Rest, sets:add_element(Abs, Seen), [Abs | Acc])
+    end.
+snapshot(Files) -> [{F, filelib:last_modified(F)} || F <- Files].

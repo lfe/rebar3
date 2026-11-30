@@ -4,6 +4,7 @@
 -export([
     compile_file/3,
     compile_file/4,
+    compile_file_tracked/4,
     format_errors/1,
     format_warnings/1,
     format_error/1,
@@ -34,6 +35,17 @@ compile_file(Source, OutDir, Opts) ->
 -spec compile_file(file:filename(), file:filename(), compile_opts(), map()) ->
     ok | {ok, [lfe_warning()]} | {error, [lfe_error()], [lfe_warning()]}.
 compile_file(Source, OutDir, Opts, ExtraOpts) ->
+    case compile_file_tracked(Source, OutDir, Opts, ExtraOpts) of
+        {ok, _Outputs, []} -> ok;
+        {ok, _Outputs, Warnings} -> {ok, Warnings};
+        {error, Errors, Warnings} -> {error, Errors, Warnings}
+    end.
+
+%% Same compilation and diagnostics as compile_file/4, with the module names
+%% returned by LFE so callers can track the artifacts actually emitted.
+-spec compile_file_tracked(file:filename(), file:filename(), compile_opts(), map()) ->
+    {ok, [file:filename()], [lfe_warning()]} | {error, [lfe_error()], [lfe_warning()]}.
+compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
     %% Ensure output directory exists
     ok = r3lfe_paths:ensure_dir(OutDir),
 
@@ -47,21 +59,25 @@ compile_file(Source, OutDir, Opts, ExtraOpts) ->
     %% Call LFE compiler
     %% LFE compiler can return various formats
     case lfe_comp:file(Source, CompilerOpts) of
-        {ok, _Module, []} ->
+        {ok, Modules, []} ->
             %% Successful compilation, no warnings (LFE returns empty list)
             ?DEBUG("Successfully compiled ~s", [Source]),
-            ok;
+            {ok, output_paths(OutDir, Modules), []};
+
+        {ok, Modules, Warnings} when is_list(Warnings) ->
+            ?DEBUG("Compiled ~s with warnings", [Source]),
+            {ok, output_paths(OutDir, Modules), normalize_warnings(Warnings)};
 
         {ok, Module} ->
             %% Successful compilation, no warnings (alternative format)
             ?DEBUG("Successfully compiled ~s -> ~s", [Source, Module]),
-            ok;
+            {ok, output_paths(OutDir, Module), []};
 
-        {ok, Module, Warnings} when Warnings =/= [] ->
+        {ok, Module, Warnings} when Warnings =/= [], not is_list(Warnings) ->
             %% Successful compilation with warnings
             ?DEBUG("Compiled ~s -> ~s with warnings", [Source, Module]),
-            FormattedWarnings = format_warnings(Warnings),
-            {ok, FormattedWarnings};
+            FormattedWarnings = format_warnings([Warnings]),
+            {ok, output_paths(OutDir, Module), FormattedWarnings};
 
         {error, Errors, Warnings} ->
             %% Compilation failed
@@ -93,6 +109,28 @@ compile_file(Source, OutDir, Opts, ExtraOpts) ->
             FormattedErrors = format_errors(FileErrors),
             {error, FormattedErrors, []}
     end.
+
+output_paths(OutDir, Modules) ->
+    Names = module_names(Modules),
+    [filename:join(OutDir, Name ++ ".beam") || Name <- lists:usort(Names)].
+
+module_names([]) -> [];
+module_names(Name) when is_atom(Name) -> [atom_to_list(Name)];
+module_names(Name) when is_binary(Name) -> [binary_to_list(Name)];
+module_names(Name) when is_list(Name) ->
+    case io_lib:char_list(Name) of
+        true -> [Name];
+        false -> lists:append([module_names(Item) || Item <- Name])
+    end;
+module_names({ok, Name}) -> module_names(Name);
+module_names({ok, Name, _}) -> module_names(Name);
+module_names(_) -> [].
+
+normalize_warnings(Items) ->
+    NonEmpty = [Item || Item <- Items, not empty_warning(Item)],
+    format_warnings(NonEmpty).
+empty_warning({_File, []}) -> true;
+empty_warning(_) -> false.
 
 %%====================================================================
 %% Compiler Options

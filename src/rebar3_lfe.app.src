@@ -14,6 +14,7 @@
     r3lfe_compiler_mod,
     r3lfe_compile_worker,
     r3lfe_compile_opts,
+    r3lfe_incremental,
     r3lfe_config,
     r3lfe_paths,
     r3lfe_dependency_scanner,

@@ -2,6 +2,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("kernel/include/file.hrl").
 
 %% CT callbacks
 -export([
@@ -32,7 +33,8 @@
     needed_files_with_first_files/1,
     needed_files_parallel_compilation/1,
     check_dependencies_newer_dependency_missing/1,
-    check_dependencies_newer_dependency_modified/1
+    check_dependencies_newer_dependency_modified/1,
+    completion_record_tracks_transitive_inputs_and_outputs/1
 ]).
 
 %%====================================================================
@@ -59,7 +61,8 @@ all() ->
         needed_files_with_first_files,
         needed_files_parallel_compilation,
         check_dependencies_newer_dependency_missing,
-        check_dependencies_newer_dependency_modified
+        check_dependencies_newer_dependency_modified,
+        completion_record_tracks_transitive_inputs_and_outputs
     ].
 
 init_per_suite(Config) ->
@@ -548,5 +551,32 @@ check_dependencies_newer_dependency_modified(Config) ->
 
     ?assert(NeedsCompile),
 
+    digraph:delete(G),
+    ok.
+
+completion_record_tracks_transitive_inputs_and_outputs(Config) ->
+    Root = ?config(test_dir, Config),
+    Source = filename:join(Root, "source.lfe"),
+    Leaf = filename:join(Root, "leaf.lfe"),
+    OutDir = filename:join(Root, "ebin"),
+    Beam = filename:join(OutDir, "real_module.beam"),
+    test_utils:write_file(Source, "(defmodule source)\n"),
+    test_utils:write_file(Leaf, "(defrecord leaf value)\n"),
+    ok = filelib:ensure_dir(Beam),
+    test_utils:write_file(Beam, <<"beam">>),
+    Snapshot = [{Source, filelib:last_modified(Source)}, {Leaf, filelib:last_modified(Leaf)}],
+    Closure = #{status => complete, files => [Source, Leaf], snapshot => Snapshot},
+    G = digraph:new([acyclic]),
+    digraph:add_vertex(G, Source, filelib:last_modified(Source)),
+    {ok, Tracked} = r3lfe_incremental:track_success(Source, Root, Snapshot, [Beam]),
+    [rebar_compiler_dag:store_artifact(G, S, T, M) || {S, T, M} <- Tracked],
+    ?assert(r3lfe_incremental:fresh(G, Source, Root, Closure)),
+    Future = {{2035, 1, 1}, {0, 0, 0}},
+    ok = file:write_file_info(Leaf, #file_info{mtime = Future}),
+    Changed = Closure#{snapshot := [{Source, filelib:last_modified(Source)},
+                                    {Leaf, filelib:last_modified(Leaf)}]},
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, Changed)),
+    ok = file:delete(Beam),
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, Closure)),
     digraph:delete(G),
     ok.

@@ -19,6 +19,9 @@
          resolve_include_file_all_candidates/1,
          resolve_include_lib_invalid_format/1,
          resolve_include_lib_app_not_loaded/1,
+         scan_content_syntax_agreement/1,
+         scanner_rejects_reader_evaluation/1,
+         scan_closure_transitive/1,
          classify_include_patterns/1,
          scan_file_with_cache_disabled/1,
          scan_content_complex_patterns/1,
@@ -43,6 +46,9 @@ all() ->
      resolve_include_file_all_candidates,
      resolve_include_lib_invalid_format,
      resolve_include_lib_app_not_loaded,
+     scan_content_syntax_agreement,
+     scanner_rejects_reader_evaluation,
+     scan_closure_transitive,
      classify_include_patterns,
      scan_file_with_cache_disabled,
      scan_content_complex_patterns,
@@ -359,15 +365,13 @@ scan_content_complex_patterns(_Config) ->
         "(defmodule test)\n"
         "(include-file  \"header1.lfe\")\n"  % Extra spaces
         "(include-lib \"app/include/header2.lfe\")\n"
-        ";; (include-file \"commented.lfe\")\n"  % Note: regex scanner will find this too
+        ";; (include-file \"commented.lfe\")\n"
         "(include-file \"header3.lfe\")\n"
         "(defun test () 'ok)\n",
 
     Forms = r3lfe_dependency_scanner:scan_content(Content),
 
-    %% Regex-based scanner finds all include patterns, even in comments
-    %% This is expected behavior for a simple pattern matcher
-    ?assertEqual(4, length(Forms)),
+    ?assertEqual(3, length(Forms)),
 
     %% Verify it found the expected files
     ?assert(lists:member({include_file, "header1.lfe"}, Forms)),
@@ -378,8 +382,7 @@ scan_content_complex_patterns(_Config) ->
 
 parse_include_forms_edge_cases(_Config) ->
     %% Test edge cases in parsing
-    %% The regex requires at least one whitespace between include-file/lib and the quote
-    %% and expects the opening paren to not have leading whitespace
+    %% Parsing follows the LFE token grammar, including harmless spacing.
     Content =
         "(include-file \"with-space.lfe\")\n"  % Normal spacing
         "(include-file  \"extra-spaces.lfe\")\n"  % Extra spaces between form and quote
@@ -390,10 +393,10 @@ parse_include_forms_edge_cases(_Config) ->
     %% Should handle all valid variations (those with required whitespace)
     ?assertEqual(3, length(Forms)),
 
-    %% Test that no-space variant is NOT matched (expected limitation of simple regex)
+    %% The lexer separates the symbol and string even without source whitespace.
     NoSpaceContent = "(include-file\"no-space.lfe\")\n",
     NoSpaceForms = r3lfe_dependency_scanner:parse_include_forms(NoSpaceContent),
-    ?assertEqual(0, length(NoSpaceForms)),
+    ?assertEqual(1, length(NoSpaceForms)),
 
     ok.
 
@@ -446,4 +449,47 @@ extract_include_path_malformed(_Config) ->
         MalformedForms
     ),
 
+    ok.
+
+scan_content_syntax_agreement(_Config) ->
+    Content =
+        ";; (include-file \"comment.lfe\")\n"
+        "(defmodule syntax-agreement (export (value 0))\n"
+        "  (include-file \"space.lfe\")\n"
+        "  (defun value () \"(include-file \\\"string.lfe\\\")\"))\n"
+        "'(include-file \"quoted.lfe\")\n"
+        "`(include-lib \"quoted/library.lfe\")\n"
+        "(progn (include-file \"progn.lfe\"))\n",
+    Includes = r3lfe_dependency_scanner:scan_content(Content),
+    ?assertEqual([{include_file, "space.lfe"}, {include_file, "progn.lfe"}], Includes),
+    ok.
+
+scanner_rejects_reader_evaluation(_Config) ->
+    erase(r3lfe_scanner_reader_eval),
+    Content = "#. (erlang:put r3lfe_scanner_reader_eval executed)",
+    ?assertEqual([], r3lfe_dependency_scanner:scan_content(Content)),
+    ?assertEqual(undefined, get(r3lfe_scanner_reader_eval)),
+    ok.
+
+scan_closure_transitive(Config) ->
+    TestDir = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(TestDir),
+    AppDir = maps:get(dir, AppData),
+    SrcDir = maps:get(src_dir, AppData),
+    IncludeDir = maps:get(include_dir, AppData),
+    Source = filename:join(SrcDir, "closure.lfe"),
+    Middle = filename:join(SrcDir, "middle.lfe"),
+    Leaf = filename:join(IncludeDir, "leaf.lfe"),
+    test_utils:write_file(Source,
+        "(defmodule closure (export (value 0)) (include-file \"middle.lfe\")\n"
+        "  (defun value () 'ok))\n"),
+    test_utils:write_file(Middle, "(include-file \"leaf.lfe\")\n"),
+    test_utils:write_file(Leaf, "(defrecord leaf value)\n"),
+    Result = r3lfe_dependency_scanner:scan_closure(
+        Source, AppDir, [IncludeDir], #{cache => false}),
+    ?assertEqual(complete, maps:get(status, Result)),
+    Files = maps:get(files, Result),
+    ?assert(lists:member(filename:absname(Source), Files)),
+    ?assert(lists:member(filename:absname(Middle), Files)),
+    ?assert(lists:member(filename:absname(Leaf), Files)),
     ok.
