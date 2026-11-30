@@ -158,8 +158,10 @@ check_value() {
     grep -Fq "value=$expected" "$LOG" || fail "$label runtime value mismatch"
 }
 exercise_noop_edit() {
-    local dir="$1" app="$2" module="$3" label="$4" main="$dir/src/$5"
-    local leaf="$(dirname "$main")/leaf.lfe" log count before
+    local dir="$1" app="$2" module="$3" label="$4" relative="$5"
+    local main="$dir/src/$relative"
+    local leaf log count
+    leaf="$(dirname "$main")/leaf.lfe"
     run_rebar "$dir" "$label-cold" compile
     log="$LOG"; count="$(worker_count "$log")"
     [ "$count" -gt 0 ] || fail "$label cold compile selected no workers"
