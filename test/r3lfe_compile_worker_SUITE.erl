@@ -316,7 +316,11 @@ build_compiler_opts_preserves_repeated_options(_Config) ->
         {parse_transform, first}, {parse_transform, second}
     ],
     BuiltOpts = r3lfe_compile_worker:build_compiler_opts(Source, "/out", Repeated),
-    ?assertEqual(Repeated, lists:sublist(BuiltOpts, length(Repeated))),
+    RequiredCount = 4,
+    ?assertEqual(
+        Repeated,
+        lists:sublist(lists:nthtail(RequiredCount, BuiltOpts), length(Repeated))
+    ),
     ?assertEqual({i, "/src"}, lists:last(BuiltOpts)),
     ok.
 
