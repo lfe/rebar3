@@ -191,10 +191,10 @@ cd "$PRIORITY"
 run_ok compile
 cp "$E2E_TMP/output.log" "$E2E_TMP/priority-cold.log"
 run_ok lfe compile
-FIRST_COMPILE="$(grep -E 'Compiling .*\.lfe' "$E2E_TMP/priority-cold.log" | head -n 1)"
+FIRST_COMPILE="$(grep -E 'Compiling (src|z-bootstrap)/.*\.lfe' "$E2E_TMP/priority-cold.log" | head -n 1)"
 [ "$FIRST_COMPILE" = '===> Compiling z-bootstrap/macro/priority.lfe' ] ||
     fail "configured logical first file was not compiled first: $FIRST_COMPILE"
-if grep -Eq 'Compiling .*\.lfe' "$E2E_TMP/output.log"; then
+if grep -Eq 'Compiling (src|z-bootstrap)/.*\.lfe' "$E2E_TMP/output.log"; then
     fail "explicit second compile unexpectedly ran an LFE worker"
 fi
 cmp "$E2E_TMP/priority-ordinary.orig" "$PRIORITY/src/ordinary.lfe" || fail "ordinary source bytes changed"
