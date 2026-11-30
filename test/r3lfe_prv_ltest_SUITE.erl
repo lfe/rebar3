@@ -237,6 +237,7 @@ add_test_paths_multiple_apps(Config) ->
 
 ltest_format_error_messages(_Config) ->
     ?assert(is_list(r3lfe_prv_ltest:format_error({test_failed, "module_test"}))),
+    ?assertEqual("clear reason", r3lfe_prv_ltest:format_error("clear reason")),
     ?assert(is_list(r3lfe_prv_ltest:format_error(unexpected_result))),
     ok.
 

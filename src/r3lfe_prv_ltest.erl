@@ -67,7 +67,10 @@ do(State) ->
 
 -spec format_error(term()) -> iolist().
 format_error(Reason) ->
-    io_lib:format("~p", [Reason]).
+    case is_list(Reason) andalso io_lib:printable_unicode_list(Reason) of
+        true -> Reason;
+        false -> io_lib:format("~p", [Reason])
+    end.
 
 %%====================================================================
 %% Internal functions
