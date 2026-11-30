@@ -3,7 +3,7 @@
 -export([run/3]).
 
 -ifdef(TEST).
--export([collect_preflight/7]).
+-export([collect_preflight/7, normalize_exception/3]).
 -endif.
 
 -type inactivity_timeout() :: pos_integer() | infinity.
@@ -30,7 +30,8 @@ run(Executable, Args, Timeout) when is_list(Executable), is_list(Args) ->
         true ->
             case start_erlexec() of
                 ok -> run_worker(Executable, Args, Timeout);
-                {error, Reason} -> {error, {command_start_failed, Reason}}
+                {error, Reason} ->
+                    {error, {command_start_failed, safe_diagnostic(Reason)}}
             end
     end;
 run(_Executable, _Args, Timeout) ->
@@ -70,16 +71,23 @@ await_worker(Ref, Worker, Monitor) ->
             receive
                 {'DOWN', Monitor, process, Worker, normal} -> Result;
                 {'DOWN', Monitor, process, Worker, Reason} ->
-                    {error, {command_cleanup_failed, {worker_exit_after_result, Reason}}}
+                    {error, {command_cleanup_failed,
+                             {worker_exit_after_result, safe_diagnostic(Reason)}}}
             end;
         {Ref, {raise, Class, Reason, Stack}} ->
             receive
-                {'DOWN', Monitor, process, Worker, normal} -> erlang:raise(Class, Reason, Stack);
+                {'DOWN', Monitor, process, Worker, normal} ->
+                    {SafeClass, SafeReason, SafeStack} =
+                        normalize_exception(Class, Reason, Stack),
+                    erlang:raise(SafeClass, SafeReason, SafeStack);
                 {'DOWN', Monitor, process, Worker, WorkerReason} ->
-                    erlang:raise(Class, {Reason, {worker_exit, WorkerReason}}, Stack)
+                    {SafeClass, SafeReason, SafeStack} =
+                        normalize_exception(
+                            Class, {Reason, {worker_exit, WorkerReason}}, Stack),
+                    erlang:raise(SafeClass, SafeReason, SafeStack)
             end;
         {'DOWN', Monitor, process, Worker, Reason} ->
-            {error, {command_cleanup_failed, {worker_failed, Reason}}}
+            {error, {command_cleanup_failed, {worker_failed, safe_diagnostic(Reason)}}}
     end.
 
 -spec worker(pid(), reference(), file:filename_all(), [string()], inactivity_timeout()) -> ok.
@@ -88,10 +96,11 @@ worker(Parent, Ref, Executable, Args, Timeout) ->
     CallerMonitor = erlang:monitor(process, Parent),
     try
         Result = run_owned_child(Parent, CallerMonitor, Executable, Args, Timeout),
-        Parent ! {Ref, {result, Result}}
+        Parent ! {Ref, {result, safe_diagnostic(Result)}}
     catch
         Class:Reason:Stack ->
-            Parent ! {Ref, {raise, Class, Reason, Stack}}
+            {SafeClass, SafeReason, SafeStack} = normalize_exception(Class, Reason, Stack),
+            Parent ! {Ref, {raise, SafeClass, SafeReason, SafeStack}}
     after
         erlang:demonitor(CallerMonitor, [flush])
     end,
@@ -247,16 +256,135 @@ run_command(Parent, CallerMonitor, Executable, Args, Timeout, Context) ->
             catch
                 Class:Reason:Stack ->
                     case cleanup_child(LightPid) of
-                        ok -> erlang:raise(Class, Reason, Stack);
+                        ok ->
+                            {SafeClass, SafeReason, SafeStack} =
+                                normalize_exception(Class, Reason, Stack),
+                            erlang:raise(SafeClass, SafeReason, SafeStack);
                         {error, CleanupReason} ->
-                            erlang:raise(Class,
-                                         {Reason, {command_cleanup_failed, CleanupReason}},
-                                         Stack)
+                            {SafeClass, SafeReason, SafeStack} = normalize_exception(
+                                Class,
+                                {Reason, {command_cleanup_failed, CleanupReason}},
+                                Stack),
+                            erlang:raise(SafeClass, SafeReason, SafeStack)
                     end
             end;
         {error, Reason} ->
             {error, {command_start_failed, Reason}}
     end.
+
+-spec normalize_exception(term(), term(), term()) -> {atom(), term(), list()}.
+normalize_exception(Class, Reason, Stack) ->
+    SafeClass = case Class of
+        error -> error;
+        exit -> exit;
+        throw -> throw;
+        _ -> error
+    end,
+    {SafeClass, safe_diagnostic(Reason), safe_stacktrace(Stack)}.
+
+-spec safe_diagnostic(term()) -> term().
+safe_diagnostic(Diagnostic) ->
+    try normalize_diagnostic(Diagnostic)
+    catch
+        _:_ -> {diagnostic_redacted, normalization_failed}
+    end.
+
+normalize_diagnostic({env, _Value}) ->
+    {env, redacted};
+normalize_diagnostic({gen_server, call, [Server, Request, Timeout]}) ->
+    {gen_server, call,
+     [safe_server(Server), {request, request_operation(Request)},
+      safe_diagnostic(Timeout)]};
+normalize_diagnostic({gen_server, call, [Server, Request]}) ->
+    {gen_server, call,
+     [safe_server(Server), {request, request_operation(Request)}]};
+normalize_diagnostic(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple([safe_diagnostic(Element) || Element <- tuple_to_list(Tuple)]);
+normalize_diagnostic(Map) when is_map(Map) ->
+    maps:from_list([normalize_map_entry(Key, Value)
+                    || {Key, Value} <- maps:to_list(Map)]);
+normalize_diagnostic([Head | Tail]) ->
+    [safe_diagnostic(Head) | safe_diagnostic(Tail)];
+normalize_diagnostic([]) ->
+    [];
+normalize_diagnostic(Value) ->
+    Value.
+
+safe_server(Server) when is_atom(Server); is_pid(Server) ->
+    Server;
+safe_server({Name, Node}) when is_atom(Name), is_atom(Node) ->
+    {Name, Node};
+safe_server(_Server) ->
+    unknown.
+
+request_operation({port, {{run, _Command, _Options}, _Link, _Sync}}) ->
+    {port, run};
+request_operation({port, _Request}) ->
+    port;
+request_operation({request, Operation}) ->
+    safe_request_operation(Operation);
+request_operation({manage, _Request}) ->
+    manage;
+request_operation({signal, _Request}) ->
+    signal;
+request_operation({Operation, _Request}) when is_atom(Operation) ->
+    safe_request_operation(Operation);
+request_operation(Operation) ->
+    safe_request_operation(Operation).
+
+safe_request_operation({port, run}) ->
+    {port, run};
+safe_request_operation(Operation)
+        when Operation =:= port; Operation =:= run; Operation =:= manage;
+             Operation =:= signal; Operation =:= stop ->
+    Operation;
+safe_request_operation(_Request) ->
+    unknown.
+
+-spec safe_stacktrace(term()) -> list().
+safe_stacktrace(Stack) ->
+    try lists:filtermap(fun safe_stack_frame/1, Stack)
+    catch
+        _:_ -> []
+    end.
+
+safe_stack_frame({Module, Function, Args, Location})
+        when is_atom(Module), is_atom(Function) ->
+    case stack_arity(Args) of
+        {ok, Arity} ->
+            {true, {Module, Function, Arity, safe_stack_location(Location)}};
+        error ->
+            false
+    end;
+safe_stack_frame({Module, Function, Args})
+        when is_atom(Module), is_atom(Function) ->
+    case stack_arity(Args) of
+        {ok, Arity} -> {true, {Module, Function, Arity, []}};
+        error -> false
+    end;
+safe_stack_frame(_Frame) ->
+    false.
+
+stack_arity(Arity) when is_integer(Arity), Arity >= 0 ->
+    {ok, Arity};
+stack_arity(Args) when is_list(Args) ->
+    try {ok, length(Args)} catch _:_ -> error end;
+stack_arity(_Args) ->
+    error.
+
+normalize_map_entry(Key, _Value) when Key =:= env; Key =:= "env"; Key =:= <<"env">> ->
+    {Key, redacted};
+normalize_map_entry(Key, Value) ->
+    {safe_diagnostic(Key), safe_diagnostic(Value)}.
+
+safe_stack_location(Location) when is_list(Location) ->
+    lists:filtermap(fun
+        ({file, File}) when is_list(File); is_binary(File) -> {true, {file, File}};
+        ({line, Line}) when is_integer(Line), Line >= 0 -> {true, {line, Line}};
+        (_) -> false
+    end, Location);
+safe_stack_location(_) ->
+    [].
 
 -spec collect(pid(), reference(), pid(), integer(), inactivity_timeout()) ->
     ok | {error, reason()}.

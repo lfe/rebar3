@@ -32,6 +32,7 @@
     command_runner_output_resets_timeout/1,
     command_runner_closed_output_device_cleans_child/1,
     command_runner_preserves_call_cwd_and_environment/1,
+    command_runner_redacts_private_diagnostic_context/1,
     command_runner_caller_disconnect_cleans_child/1,
     command_runner_normal_exit_preserves_detached_child/1,
     run_escript_provider_reports_failure/1,
@@ -64,6 +65,7 @@ all() ->
         command_runner_output_resets_timeout,
         command_runner_closed_output_device_cleans_child,
         command_runner_preserves_call_cwd_and_environment,
+        command_runner_redacts_private_diagnostic_context,
         command_runner_caller_disconnect_cleans_child,
         command_runner_normal_exit_preserves_detached_child,
         run_escript_provider_reports_failure,
@@ -409,7 +411,7 @@ command_runner_preserves_call_cwd_and_environment(Config) ->
             ?assert(string:find(Output, Dir) =/= nomatch),
             ?assert(string:find(Output, Value) =/= nomatch),
             ?assertEqual(TrapExitBefore, process_info(self(), trap_exit))
-        end, [{FirstDir, "first-owned-value"}, {SecondDir, "second-owned-value"}])
+        end, [{FirstDir, "first owned value"}, {SecondDir, "second owned value"}])
     after
         ok = file:set_cwd(OriginalCwd),
         case PreviousEnv of
@@ -417,6 +419,61 @@ command_runner_preserves_call_cwd_and_environment(Config) ->
             Value -> true = os:putenv(EnvName, Value)
         end
     end,
+    ok.
+
+command_runner_redacts_private_diagnostic_context(_Config) ->
+    Sentinel = "ARC03_S02_PRIVATE_SENTINEL=owned value with spaces",
+    EnvOption = {env, [clear, Sentinel]},
+    Options = [stdout, EnvOption, {cd, "/private/owned caller cwd"}],
+    Request = {port, {{run, ["/bin/echo", "private argv sentinel"], Options}, link, false}},
+    CallFailure = {noproc, {gen_server, call, [exec, Request, 30000]}},
+    Reason = {command_cleanup_failed,
+              {worker_failed, {exit, CallFailure}},
+              #{context => [{env, [clear, Sentinel]},
+                            #{env => Sentinel, nested => {env, Sentinel}}]}},
+    Stack = [
+        {exec, do_run, [{run, ["/bin/echo"], Options}, link, 30000],
+         [{file, "exec.erl"}, {line, 1289}, {error_info, #{env => Sentinel}}]},
+        {r3lfe_command, run_command, ["private command args", Options],
+         [{file, "r3lfe_command.erl"}, {line, 250}]},
+        malformed_stack_frame
+    ],
+    {error, SafeReason, SafeStack} =
+        r3lfe_command:normalize_exception(error, Reason, Stack),
+    Formatted = lists:flatten(io_lib:format("~tp~n~tp", [SafeReason, SafeStack])),
+    ?assertEqual(nomatch, string:find(Formatted, Sentinel)),
+    ?assertEqual(nomatch, string:find(Formatted, "private argv sentinel")),
+    ?assertEqual(nomatch, string:find(Formatted, "private command args")),
+    ?assertEqual(nomatch, string:find(Formatted, "owned caller cwd")),
+    ?assert(string:find(Formatted, "gen_server") =/= nomatch),
+    ?assert(string:find(Formatted, "{port,run}") =/= nomatch),
+    ?assert(string:find(Formatted, "do_run") =/= nomatch),
+    ?assert(string:find(Formatted, "1289") =/= nomatch),
+    ?assertEqual([], lists:filter(fun(Frame) -> Frame =:= malformed_stack_frame end,
+                                  SafeStack)),
+    ?assertEqual({error, SafeReason, SafeStack},
+        r3lfe_command:normalize_exception(error, SafeReason, SafeStack)),
+    Caught = try erlang:raise(error, SafeReason, SafeStack) of
+        _ -> unexpected_success
+    catch error:CaughtReason:CaughtStack -> {error, CaughtReason, CaughtStack} end,
+    ?assertMatch({error, SafeReason, _}, Caught),
+    ?assertEqual(nomatch, string:find(
+        lists:flatten(io_lib:format("~tp", [Caught])), Sentinel)),
+    {exit, SafeExitReason, SafeExitStack} =
+        r3lfe_command:normalize_exception(exit, CallFailure, Stack),
+    CaughtExit = try erlang:raise(exit, SafeExitReason, SafeExitStack) of
+        _ -> unexpected_success
+    catch exit:ExitReason:ExitStack -> {exit, ExitReason, ExitStack} end,
+    ?assertMatch({exit, SafeExitReason, _}, CaughtExit),
+    ?assertEqual(nomatch, string:find(
+        lists:flatten(io_lib:format("~tp", [CaughtExit])), Sentinel)),
+    OpaqueRequest = {gen_server, call,
+                     [exec, {request, {port, run, "opaque request sentinel"}}, 10]},
+    {error, SafeOpaqueRequest, _} =
+        r3lfe_command:normalize_exception(error, OpaqueRequest, []),
+    SafeOpaqueText = lists:flatten(io_lib:format("~tp", [SafeOpaqueRequest])),
+    ?assertEqual(nomatch, string:find(SafeOpaqueText, "opaque request sentinel")),
+    ?assert(string:find(SafeOpaqueText, "unknown") =/= nomatch),
     ok.
 
 command_runner_normal_exit_preserves_detached_child(Config) ->
