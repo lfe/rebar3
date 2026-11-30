@@ -53,10 +53,12 @@ scan_content(Content) when is_list(Content) ->
 resolve_include(Form, AppDir) ->
     resolve_include(Form, AppDir, [filename:join(AppDir, ?DEFAULT_INCLUDE_DIR)]).
 resolve_include({include_file, Path}, AppDir, IncludeDirs) ->
-    resolve(Path, [filename:absname(D) || D <- IncludeDirs] ++ [filename:absname(AppDir)], undefined);
+    public_resolution(resolve(Path,
+        [filename:absname(D) || D <- IncludeDirs] ++ [filename:absname(AppDir)], undefined));
 resolve_include({include_lib, Path}, AppDir, IncludeDirs) ->
-    resolve(Path, [filename:absname(D) || D <- IncludeDirs] ++
-                  [filename:dirname(filename:absname(AppDir))], lib).
+    public_resolution(resolve(Path,
+        [filename:absname(D) || D <- IncludeDirs] ++
+            [filename:dirname(filename:absname(AppDir))], lib)).
 
 parse_include_forms(Content) ->
     case safe_forms(Content) of
@@ -216,6 +218,8 @@ resolve(Name, Search, Lib) ->
 candidate(Dir, Name) -> case filename:pathtype(Name) of absolute -> Name; _ -> filename:join(Dir, Name) end.
 first_file([]) -> error;
 first_file([P | Ps]) -> case filelib:is_regular(P) of true -> {ok, P}; false -> first_file(Ps) end.
+public_resolution(error) -> {error, not_found};
+public_resolution(Result) -> Result.
 resolve_lib(Name) ->
     case filename:split(Name) of
         [App | Parts] ->
