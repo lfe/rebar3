@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOURCE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+OUTER_RUN_ROOT="${CI_PIN_RUN_ROOT:?}"
 BRANCH="$(git -C "$SOURCE_DIR" branch --show-current)"
 SHA="$(git -C "$SOURCE_DIR" rev-parse --verify HEAD^{commit})"
 [ -z "$(git -C "$SOURCE_DIR" status --porcelain=v1 --untracked-files=all)" ]
@@ -14,7 +15,11 @@ ROOT="$(mktemp -d "$TMP_PARENT/rebar3-lfe-options-e2e.XXXXXXXX")"
 ROOT="$(cd "$ROOT" && pwd -P)"
 OWNER=codex-cc
 printf 'owner=%s\npurpose=ci-pin-launch-v1\n' "$OWNER" > "$ROOT/OWNER"
-mkdir -p "$ROOT/home" "$ROOT/tmp" "$ROOT/global-config" "$ROOT/cache" "$ROOT/logs"
+mkdir -p "$ROOT/home" "$ROOT/tmp" "$ROOT/global-config" "$ROOT/cache" "$ROOT/logs" "$ROOT/bin"
+for tool in rebar3 escript erl; do cp "$OUTER_RUN_ROOT/bin/$tool" "$ROOT/bin/$tool"; chmod +x "$ROOT/bin/$tool"; done
+for tool in rebar3 escript erl; do
+    [ "$(shasum -a 256 "$ROOT/bin/$tool" | awk '{print $1}')" = "4cb8fa60a50496cebd9d8ad4688a12a05ac9ab861465f38ce60a9210f2d08d1e" ]
+done
 MANIFEST="$ROOT/source-stage.tsv"; : > "$MANIFEST"
 LAUNCH="$SCRIPT_DIR/ci_pin_launch.sh"
 export CI_PIN_LAUNCHER="$LAUNCH" CI_PIN_RUN_ROOT="$ROOT" CI_PIN_OWNER="$OWNER"
@@ -53,6 +58,7 @@ done
 if [ -n "${CI_PIN_HEX_CACHE_SEED:-}" ]; then
     SEED="$(cd "$CI_PIN_HEX_CACHE_SEED" && pwd -P)"; [ -d "$SEED/hex" ] && SEED="$SEED/hex"
     mkdir -p "$ROOT/cache/hex"; cp -RL "$SEED/." "$ROOT/cache/hex/"
+    find "$ROOT/cache/hex" -type f \( -name 'rebar3_lfe-*.tar' -o -name 'rebar3_lfe-*.etag' \) -delete
 fi
 run_rebar "$PLUGIN" candidate-compile compile
 PLUGIN_EBIN="$PLUGIN/_build/default/lib/rebar3_lfe/ebin"
