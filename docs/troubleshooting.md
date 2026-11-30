@@ -209,7 +209,7 @@ Error: ltest not found
 {profiles, [
     {test, [
         {deps, [
-            {ltest, "0.13.5"}
+            {ltest, "~> 0.14"}
         ]}
     ]}
 ]}.
@@ -219,6 +219,20 @@ Then:
 ```bash
 rebar3 as test lfe ltest
 ```
+
+The plugin requires ltest 0.14.0 or newer because that API returns tagged
+failures that rebar3 can report as a failed command. ltest 0.13.x is rejected
+before tests run.
+
+### Module selection is unsupported
+
+Published ltest 0.14.0 supports ordinary test runs but does not provide the
+module-selector API. A requested `--module` or `--suite` therefore fails before
+tests run; the provider will not silently run the full test population. Use an
+ltest build that explicitly exports its selector API when module selection is
+needed. `--test` / `-t` function selection is unsupported and is always
+rejected; use `--test-type` / `-T` to choose `unit`, `system`, `integration`,
+or `all` groups instead.
 
 ### Include from dependency fails
 
