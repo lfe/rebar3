@@ -519,7 +519,7 @@ run_escript_mode() {
     run_rebar "$project" escript-compile compile
     run_rebar "$project" escript-escriptize lfe escriptize
     run_rebar "$project" escript-run lfe run-escript -- 1 2 5
-    assert_has "escript reports exact argument list" "$LOG" "Got args: [1,2,5]"
+    assert_has "escript reports exact argument list" "$LOG" 'Got args: ("1" "2" "5")'
     assert_has "escript reports Answer 42" "$LOG" "Answer: 42"
     assert_candidate_runtime "$project" escript
 }
