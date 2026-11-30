@@ -195,7 +195,7 @@ LEAF
 
 mkdir -p "$RUN_ROOT/consumers"
 FLAT="$RUN_ROOT/consumers/flat"
-write_project "$FLAT" flat_e2e src/main.lfe flat_probe
+write_project "$FLAT" flat_e2e main.lfe flat_probe
 exercise_noop_edit "$FLAT" flat_e2e flat_probe flat main.lfe
 
 MIXED="$RUN_ROOT/consumers/mixed"
