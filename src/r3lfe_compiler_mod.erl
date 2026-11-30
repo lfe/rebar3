@@ -133,12 +133,12 @@ needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
                       || Source <- FoundFiles],
     ok = prepare_manual_dag(G, FoundFiles, AppInfo),
     EbinDir = r3lfe_config:get_out_dir(AppInfo),
-    AppContext = compiler_context(AppInfo),
+    BaseContext = compiler_context(AppInfo),
     SnapshotInfo = [{Source, Closure, source_stamp(G, Source),
-                     native_final_opts(AppInfo, Source, EbinDir), AppContext,
+                     native_final_opts(AppInfo, Source, EbinDir), BaseContext,
                      r3lfe_incremental:options_fingerprint(
                          Source, EbinDir,
-                         native_final_opts(AppInfo, Source, EbinDir), AppContext)} ||
+                         native_final_opts(AppInfo, Source, EbinDir), BaseContext)} ||
                     {Source, Closure} <- Closures],
     NeededFiles = [Source || {Source, Closure, Stamp, _FinalOpts, _Context, Fingerprint}
                                   <- SnapshotInfo,
@@ -147,8 +147,8 @@ needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
                                  Fingerprint)],
     SnapshotOpts = [{r3lfe_snapshot, Source, Closure, Stamp,
                      proplists:get_value(Source, PreviousInputs, []), FinalOpts,
-                     AppContext, Fingerprint} ||
-                    {Source, Closure, Stamp, FinalOpts, AppContext, Fingerprint}
+                     SourceContext, Fingerprint} ||
+                    {Source, Closure, Stamp, FinalOpts, SourceContext, Fingerprint}
                         <- SnapshotInfo],
 
     ?DEBUG("Files needing compilation: ~p", [length(NeededFiles)]),
