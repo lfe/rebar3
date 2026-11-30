@@ -67,9 +67,14 @@ do(State) ->
 
 -spec format_error(term()) -> iolist().
 format_error(Reason) ->
-    case is_list(Reason) andalso io_lib:printable_unicode_list(Reason) of
-        true -> Reason;
-        false -> io_lib:format("~p", [Reason])
+    case Reason of
+        List when is_list(List) ->
+            Flat = lists:flatten(List),
+            case io_lib:printable_unicode_list(Flat) of
+                true -> Flat;
+                false -> io_lib:format("~p", [Reason])
+            end;
+        _ -> io_lib:format("~p", [Reason])
     end.
 
 %%====================================================================
