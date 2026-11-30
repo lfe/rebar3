@@ -62,7 +62,7 @@ run_rebar() {
     [ "$(git -C "$SOURCE_DIR" rev-parse HEAD)" = "$SOURCE_SHA" ] || return 1
     [ -z "$(git -C "$SOURCE_DIR" status --porcelain=v1 --untracked-files=all)" ] || return 1
     new_log "$label"
-    "$RUN_ROOT/bin/rebar3" "$@" > "$LOG" 2>&1 || status=$?
+    (cd "$cwd" && "$RUN_ROOT/bin/rebar3" "$@") > "$LOG" 2>&1 || status=$?
     echo "exit=$status" >> "$LOG"
     [ "$status" -eq 0 ] || { cat "$LOG" >&2; return "$status"; }
     echo "PASS $label exit=0 log=$LOG"
