@@ -141,7 +141,7 @@ run_rebar() {
     } >> "$LOG"
     local status=0 source_branch
     source_branch="$(git -C "$SOURCE_DIR" branch --show-current)"
-    CI_PIN_STREAM_OUTPUT=1 CI_PIN_PROOF_FILE="${PROOF_FILE:-}" "$LAUNCHER" "$RUN_ROOT" "$RUN_OWNER" "$SOURCE_DIR" \
+    CI_PIN_STREAM_OUTPUT=1 CI_PIN_PROOF_FILE="${PROOF_FILE:-}" bash "$LAUNCHER" "$RUN_ROOT" "$RUN_OWNER" "$SOURCE_DIR" \
         "$source_branch" "$SOURCE_HEAD" "$SOURCE_STAGE" "$cwd" "$label" -- "$REBAR3" "$@" \
         >> "$LOG" 2>&1 || status=$?
     echo "exit=$status" >> "$LOG"
@@ -163,7 +163,7 @@ run_escript() {
     local status=0 source_branch escript_path
     source_branch="$(git -C "$SOURCE_DIR" branch --show-current)"
     escript_path="$(command -v escript)"
-    CI_PIN_STREAM_OUTPUT=1 CI_PIN_PROOF_FILE="${PROOF_FILE:-}" "$LAUNCHER" "$RUN_ROOT" "$RUN_OWNER" "$SOURCE_DIR" \
+    CI_PIN_STREAM_OUTPUT=1 CI_PIN_PROOF_FILE="${PROOF_FILE:-}" bash "$LAUNCHER" "$RUN_ROOT" "$RUN_OWNER" "$SOURCE_DIR" \
         "$source_branch" "$SOURCE_HEAD" "$SOURCE_STAGE" "$cwd" "$label" -- "$escript_path" "$@" \
         >> "$LOG" 2>&1 || status=$?
     echo "exit=$status" >> "$LOG"
@@ -525,7 +525,7 @@ run_format() {
 set -euo pipefail
 cwd="$(pwd -P)"
 source_branch="$(git -C "$CI_PIN_SOURCE" branch --show-current)"
-CI_PIN_STREAM_OUTPUT=1 exec "$CI_PIN_LAUNCHER" "$CI_PIN_RUN_ROOT" "$CI_PIN_OWNER" "$CI_PIN_SOURCE" \
+CI_PIN_STREAM_OUTPUT=1 exec bash "$CI_PIN_LAUNCHER" "$CI_PIN_RUN_ROOT" "$CI_PIN_OWNER" "$CI_PIN_SOURCE" \
     "$source_branch" "$CI_PIN_SHA" "$CI_PIN_MANIFEST" "$cwd" formatter-rebar3 -- "$CI_PIN_REAL_REBAR3" "$@"
 WRAPPER
     cat > "$RUN_ROOT/escript-guarded" <<'WRAPPER'
@@ -533,7 +533,7 @@ WRAPPER
 set -euo pipefail
 cwd="$(pwd -P)"
 source_branch="$(git -C "$CI_PIN_SOURCE" branch --show-current)"
-exec "$CI_PIN_LAUNCHER" "$CI_PIN_RUN_ROOT" "$CI_PIN_OWNER" "$CI_PIN_SOURCE" \
+exec bash "$CI_PIN_LAUNCHER" "$CI_PIN_RUN_ROOT" "$CI_PIN_OWNER" "$CI_PIN_SOURCE" \
     "$source_branch" "$CI_PIN_SHA" "$CI_PIN_MANIFEST" "$cwd" formatter-escript -- "$(command -v escript)" "$@"
 WRAPPER
     chmod +x "$RUN_ROOT/rebar3-guarded" "$RUN_ROOT/escript-guarded"
