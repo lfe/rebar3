@@ -355,8 +355,9 @@ prepare_outer() {
 
 assert_candidate_runtime() {
     local consumer="$1" label="$2" proof
+    shift 2
     proof="$RUN_ROOT/$label-proof.term"
-    PROOF_FILE="$proof" run_rebar "$consumer" "$label-runtime-attribution" lfe eval \
+    PROOF_FILE="$proof" run_rebar "$consumer" "$label-runtime-attribution" "$@" lfe eval \
         '(: file write_file (: os getenv "CI_PIN_PROOF_FILE") (: erlang term_to_binary (list (tuple '\''rebar3_lfe (: code which '\''rebar3_lfe) (: rebar3_lfe module_info '\''md5)) (tuple '\''r3lfe_prv_compile (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5)))))'
     [ -f "$proof" ] || { echo "FAIL $label VM did not write attribution proof" >&2; return 1; }
     verify_runtime_proof "$consumer" "$proof" "$label-runtime-attribution" >/dev/null
@@ -480,7 +481,7 @@ run_main() {
     run_rebar "$project" main-execute lfe run -- 42
     assert_has "main template reports the actual executable and exact string argv" "$LOG" \
         "Running script '$REBAR3' with args [\"42\"] ..."
-    assert_regex "main template emits generated hello-world result" "$LOG" '^hello-world$'
+    assert_regex "main template emits generated hello-world result" "$LOG" "^'hello-world'$"
     assert_candidate_runtime "$project" main
 }
 
@@ -534,17 +535,17 @@ run_release() {
     assert_candidate_runtime "$parent" release-outer
     assert_file "generated release source exists" "$project/apps/candidate_release/src/candidate_release.lfe"
     prepare_generated "$project" release
-    run_rebar "$project" release-compile compile
-    run_rebar "$project" release-build lfe release
+    run_rebar "$project" release-compile as prod compile
+    run_rebar "$project" release-build as prod lfe release
     local release_launcher release_boot
-    release_launcher="$(find "$project/_build/default/rel" -type f -path '*/bin/candidate_release' -print -quit)"
-    release_boot="$(find "$project/_build/default/rel" -type f -name start.boot -print -quit)"
+    release_launcher="$(find "$project/_build/prod/rel" -type f -path '*/bin/candidate_release' -print -quit)"
+    release_boot="$(find "$project/_build/prod/rel" -type f -name start.boot -print -quit)"
     [ -n "$release_launcher" ] && [ -x "$release_launcher" ] || {
         echo "FAIL release has no executable candidate_release launcher in effective output" >&2; return 1;
     }
     [ -n "$release_boot" ] || { echo "FAIL release has no start.boot artifact in effective output" >&2; return 1; }
     echo "PASS release artifacts: launcher=$release_launcher boot=$release_boot"
-    assert_candidate_runtime "$project" release
+    assert_candidate_runtime "$project" release as prod
 }
 
 run_versions() {
