@@ -322,9 +322,10 @@ check_unsupported_library() {
         fi
         [ "$status" -ne 0 ] || fail "$name request '$args' unexpectedly succeeded"
         assert_lacks 'LTEST_E2E:'
-        if [ "$name" = "published-0.14.0" ]; then
+        if [[ "$args" == --test* ]]; then
+            assert_has 'function selection is unsupported'
+        elif [ "$name" = "published-0.14.0" ]; then
             if [ "$args" = "" ]; then assert_has 'Tests:'
-            elif [[ "$args" == --test* ]]; then assert_has 'function selection is unsupported'
             else assert_has 'published ltest 0.14.0 supports ordinary runs but not selectors'
             fi
         else
