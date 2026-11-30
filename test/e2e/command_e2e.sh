@@ -145,15 +145,19 @@ guard() {
 
 capture() {
     local status=0 PROFILE="${PROFILE:-}"
+    local -a DEBUG_ENV=()
+    if [ -n "${DEBUG:-}" ]; then DEBUG_ENV=("DEBUG=$DEBUG"); fi
     guard
     if [ -n "$PROFILE" ]; then
         env -u ERL_AFLAGS -u ERL_FLAGS -u ESCRIPT_EMULATOR \
+            "${DEBUG_ENV[@]}" \
             HOME="$E2E_TMP/home" TMPDIR="$E2E_TMP/tmp" \
             REBAR_GLOBAL_CONFIG_DIR="$E2E_TMP/global-config" \
             REBAR_CACHE_DIR="$E2E_TMP/cache" ERL_LIBS="$CONSUMER/_checkouts" \
             REBAR_PROFILE="$PROFILE" "$REBAR3" "$@" >"$OUT" 2>&1 || status=$?
     else
         env -u ERL_AFLAGS -u ERL_FLAGS -u ESCRIPT_EMULATOR \
+            "${DEBUG_ENV[@]}" \
             HOME="$E2E_TMP/home" TMPDIR="$E2E_TMP/tmp" \
             REBAR_GLOBAL_CONFIG_DIR="$E2E_TMP/global-config" \
             REBAR_CACHE_DIR="$E2E_TMP/cache" ERL_LIBS="$CONSUMER/_checkouts" \
@@ -263,7 +267,9 @@ main(Args) ->
     io:format("release-success-stdout~n"),
     io:format(standard_error, "release-success-stderr~n", []),
     halt(0).
-hex(Text) -> lists:flatten([io_lib:format("~2.16.0B", [B]) || B <- Text]).
+hex(Text) -> hex_bytes(unicode:characters_to_binary(Text)).
+hex_bytes(Binary) ->
+    lists:flatten([io_lib:format("~2.16.0B", [Byte]) || <<Byte>> <= Binary]).
 wait_for_stop(_StopFile, 0) -> ok;
 wait_for_stop(StopFile, Count) ->
     case filelib:is_file(StopFile) of
@@ -272,11 +278,15 @@ wait_for_stop(StopFile, Count) ->
     end.
 ESCRIPT
 chmod 755 "$RELEASE_PROBE"
-RELEASE_ARGS=("hello world" "quote'and\"" "123" "" "," "--" "; touch release-must-not-exist" '$(touch release-also-must-not-exist)')
-PROFILE=e2e assert_zero "run-release reaches generated relx escript launcher" \
+RELEASE_ARGS=("hello world" "quote'and\"" "雪'x" "123" "" "," "--" "; touch release-must-not-exist" '$(touch release-also-must-not-exist)')
+DEBUG=1 PROFILE=e2e assert_zero "run-release reaches generated relx escript launcher" \
     lfe run-release -- escript bin/command_probe.escript "${RELEASE_ARGS[@]}"
 assert_out_has "generated release receives exact mixed argv" \
-    "RELEASE_ARGV_HEX:68656C6C6F20776F726C64,71756F746527616E6422,313233,,2C,2D2D,3B20746F7563682072656C656173652D6D7573742D6E6F742D6578697374,2428746F7563682072656C656173652D616C736F2D6D7573742D6E6F742D657869737429"
+    "RELEASE_ARGV_HEX:68656C6C6F20776F726C64,71756F746527616E6422,E99BAA2778,313233,,2C,2D2D,3B20746F7563682072656C656173652D6D7573742D6E6F742D6578697374,2428746F7563682072656C656173652D616C736F2D6D7573742D6E6F742D657869737429"
+if ! grep -F 'Executing:' "$OUT" | grep -Fq '雪'; then
+    fail "actual release DEBUG diagnostic does not contain Unicode argv"
+fi
+pass "actual release DEBUG diagnostic contains Unicode argv"
 assert_out_has "generated release stdout is streamed" release-success-stdout
 assert_out_has "generated release stderr is streamed" release-success-stderr
 [ ! -e "$CONSUMER/release-must-not-exist" ] || fail "release shell separator created a side effect"

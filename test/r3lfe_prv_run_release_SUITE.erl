@@ -32,6 +32,7 @@
     validate_command_unknown/1,
     build_command_line_simple/1,
     build_command_line_with_args/1,
+    build_command_line_with_unicode_args/1,
     run_release_forwards_arguments/1,
     run_release_nonzero_status_returns_error/1,
     run_release_configured_timeout_kills_child/1,
@@ -67,6 +68,7 @@ all() ->
         validate_command_unknown,
         build_command_line_simple,
         build_command_line_with_args,
+        build_command_line_with_unicode_args,
         run_release_forwards_arguments,
         run_release_nonzero_status_returns_error,
         run_release_configured_timeout_kills_child,
@@ -358,6 +360,16 @@ build_command_line_with_args(_Config) ->
     ?assert(string:str(Result, "eval") > 0),
     ?assert(string:str(Result, "io:format") > 0),
     ?assert(string:str(Result, "\\''test") > 0),
+
+    ok.
+
+build_command_line_with_unicode_args(_Config) ->
+    Script = "/path/to/release",
+    UnicodeArg = [38634, $', $x],
+    Expected = "'/path/to/release' '" ++ [38634] ++ "'\\''x'",
+
+    ?assertEqual(Expected,
+                 r3lfe_prv_run_release:build_command_line(Script, [UnicodeArg])),
 
     ok.
 

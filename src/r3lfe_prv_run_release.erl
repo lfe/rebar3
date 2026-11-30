@@ -72,7 +72,7 @@ do(State) ->
                         {error, format_error({release_script_not_found, ReleaseScript})};
                     true ->
                         %% Execute command
-                        ?INFO("Running release command: ~s",
+                        ?INFO("Running release command: ~ts",
                               [format_command_args(CommandArgs)]),
 
                         LfeConfig = rebar_state:get(State, lfe, []),
@@ -104,13 +104,13 @@ format_error(no_command) ->
     "Available commands: start, stop, restart, status, ping, console, remote_console, attach";
 format_error({release_script_not_found, Script}) ->
     io_lib:format(
-        "Release script not found: ~s~n"
+        "Release script not found: ~ts~n"
         "Run 'rebar3 lfe release' first to build the release.",
         [Script]
     );
 format_error({invalid_command, Command}) ->
     io_lib:format(
-        "Invalid command: ~s~n"
+        "Invalid command: ~ts~n"
         "Valid commands: start, stop, restart, status, ping, console, remote_console, attach",
         [Command]
     );
@@ -179,7 +179,7 @@ validate_command(Command) ->
         true ->
             Command;
         false ->
-            ?WARN("Unrecognized command: ~s (passing through anyway)", [Command]),
+            ?WARN("Unrecognized command: ~ts (passing through anyway)", [Command]),
             Command
     end.
 
@@ -242,7 +242,7 @@ get_release_output_dir(State) ->
 -spec run_release_command(string(), [string()], pos_integer() | infinity) ->
     ok | {error, term()}.
 run_release_command(ReleaseScript, CommandArgs, Timeout) ->
-    ?DEBUG("Executing: ~s", [build_command_line(ReleaseScript, CommandArgs)]),
+    ?DEBUG("Executing: ~ts", [build_command_line(ReleaseScript, CommandArgs)]),
     execute_command(ReleaseScript, CommandArgs, Timeout).
 
 %% @doc Build command line string
@@ -281,7 +281,7 @@ execute_interactive(CmdLine) ->
     %% so it takes over the terminal properly
 
     ?INFO("Starting interactive session...", []),
-    ?INFO("Command: ~s", [CmdLine]),
+    ?INFO("Command: ~ts", [CmdLine]),
 
     %% Note: This will replace the current process
     %% The rebar3 command will exit when the release script exits
@@ -326,7 +326,7 @@ normalize_command_args(CommandArgs) ->
 
 -spec shell_quote(string()) -> string().
 shell_quote(Str) ->
-    Escaped = re:replace(Str, "'", "'\\\\''", [global, {return, list}]),
+    Escaped = re:replace(Str, "'", "'\\\\''", [global, {return, list}, unicode]),
     "'" ++ Escaped ++ "'".
 
 -spec format_command_args([string()]) -> string().
