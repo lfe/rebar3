@@ -283,34 +283,45 @@ assert_value() {
         profile_csv="${profile// /,}"
         profile_args=(as "$profile_csv")
     fi
-    CONFIG_E2E_VALUE="$proof" run_rebar "$dir" "$label-eval" \
-        "${profile_args[@]}" lfe eval \
-        "(: file write_file (: os getenv \"CONFIG_E2E_VALUE\") (: erlang term_to_binary $expression))"
+    if [ "$profile" = default ]; then
+        CONFIG_E2E_VALUE="$proof" run_rebar "$dir" "$label-eval" lfe eval \
+            "(: file write_file (: os getenv \"CONFIG_E2E_VALUE\") (: erlang term_to_binary $expression))"
+    else
+        CONFIG_E2E_VALUE="$proof" run_rebar "$dir" "$label-eval" \
+            "${profile_args[@]}" lfe eval \
+            "(: file write_file (: os getenv \"CONFIG_E2E_VALUE\") (: erlang term_to_binary $expression))"
+    fi
     [ -f "$proof" ] || { echo "$label missing exact runtime value proof" >&2; return 1; }
     write_value_reader
     run_escript "$RUN_ROOT" "$label-value-proof" "$RUN_ROOT/value.escript" "$proof" "$expected"
 }
 assert_candidate_runtime() {
     local dir="$1" label="$2" profile="$3"
-    local proof="$dir/$label-runtime-proof.term" profile_args=() gitdir checkout matches=()
+    local proof="$dir/$label-runtime-proof.term" profile_args=() gitdir checkout match_count=0
     if [ "$profile" != default ]; then
         local profile_names=() profile_csv
         read -r -a profile_names <<< "$profile"
         profile_csv="${profile// /,}"
         profile_args=(as "$profile_csv")
     fi
-    CONFIG_E2E_PROOF="$proof" run_rebar "$dir" "$label-runtime-attribution" \
-        "${profile_args[@]}" lfe eval \
-        '(: file write_file (: os getenv "CONFIG_E2E_PROOF") (: erlang term_to_binary (list (tuple '\''rebar3_lfe (: code which '\''rebar3_lfe) (: rebar3_lfe module_info '\''md5)) (tuple '\''r3lfe_prv_compile (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5)) (tuple '\''r3lfe_config (: code which '\''r3lfe_config) (: r3lfe_config module_info '\''md5)))))'
+    if [ "$profile" = default ]; then
+        CONFIG_E2E_PROOF="$proof" run_rebar "$dir" "$label-runtime-attribution" lfe eval \
+            '(: file write_file (: os getenv "CONFIG_E2E_PROOF") (: erlang term_to_binary (list (tuple '\''rebar3_lfe (: code which '\''rebar3_lfe) (: rebar3_lfe module_info '\''md5)) (tuple '\''r3lfe_prv_compile (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5)) (tuple '\''r3lfe_config (: code which '\''r3lfe_config) (: r3lfe_config module_info '\''md5)))))'
+    else
+        CONFIG_E2E_PROOF="$proof" run_rebar "$dir" "$label-runtime-attribution" \
+            "${profile_args[@]}" lfe eval \
+            '(: file write_file (: os getenv "CONFIG_E2E_PROOF") (: erlang term_to_binary (list (tuple '\''rebar3_lfe (: code which '\''rebar3_lfe) (: rebar3_lfe module_info '\''md5)) (tuple '\''r3lfe_prv_compile (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5)) (tuple '\''r3lfe_config (: code which '\''r3lfe_config) (: r3lfe_config module_info '\''md5)))))'
+    fi
     [ -f "$proof" ] || { echo "missing consumer runtime proof: $proof" >&2; return 1; }
     while IFS= read -r -d '' gitdir; do
-        [ "$(basename "$(dirname "$gitdir")")" = rebar3_lfe ] && \
-            matches+=("$(dirname "$gitdir")")
+        if [ "$(basename "$(dirname "$gitdir")")" = rebar3_lfe ]; then
+            checkout="$(dirname "$gitdir")"
+            match_count=$((match_count + 1))
+        fi
     done < <(find "$dir/_build" -name .git -prune -print0 2>/dev/null)
-    [ "${#matches[@]}" -eq 1 ] || {
-        echo "$label expected one rebar3_lfe checkout, found ${#matches[@]}" >&2; return 1;
+    [ "$match_count" -eq 1 ] || {
+        echo "$label expected one rebar3_lfe checkout, found $match_count" >&2; return 1;
     }
-    checkout="${matches[0]}"
     [ "$(git -C "$checkout" rev-parse --verify HEAD^{commit})" = "$SOURCE_SHA" ] || {
         echo "$label plugin checkout has wrong source revision: $checkout" >&2; return 1;
     }
@@ -323,14 +334,14 @@ assert_candidate_runtime() {
 }
 
 find_beam() {
-    local dir="$1" module="$2" matches=()
-    while IFS= read -r -d '' beam; do matches+=("$beam"); done < <(
+    local dir="$1" module="$2" match_count=0 beam_path=""
+    while IFS= read -r -d '' beam; do match_count=$((match_count + 1)); beam_path="$beam"; done < <(
         find "$dir/_build" -type f -path "*/lib/config_e2e/ebin/$module.beam" -print0
     )
-    [ "${#matches[@]}" -eq 1 ] || {
-        echo "expected one $module beam under $dir, found ${#matches[@]}" >&2; return 1;
+    [ "$match_count" -eq 1 ] || {
+        echo "expected one $module beam under $dir, found $match_count" >&2; return 1;
     }
-    printf '%s\n' "${matches[0]}"
+    printf '%s\n' "$beam_path"
 }
 
 compile_and_check() {
@@ -342,7 +353,11 @@ compile_and_check() {
         profile_csv="${profile// /,}"
         profile_args=(as "$profile_csv")
     fi
-    run_rebar "$dir" "$label-compile" "${profile_args[@]}" compile
+    if [ "$profile" = default ]; then
+        run_rebar "$dir" "$label-compile" compile
+    else
+        run_rebar "$dir" "$label-compile" "${profile_args[@]}" compile
+    fi
     assert_value "$dir" "$profile" "$label-selected" '(probe:value)' "$value"
     assert_value "$dir" "$profile" "$label-first-root" '(probe:unique_z_value)' 11
     assert_value "$dir" "$profile" "$label-second-root" '(probe:unique_a_value)' 22
