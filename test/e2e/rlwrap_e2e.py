@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 MARKER = "REBAR3_LFE_RLWRAP_ACTIVE"
@@ -133,24 +134,15 @@ def write_runtime_files(
     trampoline_observation: Path,
     compatibility_observation: Path,
     plugin_ebin: Path,
-    logger_ebin: Path,
+    logger_ebins: list[Path],
     history: Path,
     completion: Path,
 ) -> None:
-    # Test-only logger stub; it does not replace candidate command behavior.
-    api_stub = fixture / "rebar_api.erl"
-    api_stub.write_text(
-        "-module(rebar_api).\n"
-        "-export([info/2, debug/2]).\n"
-        "info(_, _) -> ok.\n"
-        "debug(_, _) -> ok.\n",
-        encoding="utf-8",
-    )
-
+    logger_paths = "".join(f"    add_path(\"{path}\"),\n" for path in logger_ebins)
     script_text = f'''#!/usr/bin/env escript
 main(Args) ->
     add_path("{plugin_ebin}"),
-    add_path("{logger_ebin}"),
+{logger_paths}    rebar_log:init(standard_error, 3),
     case os:getenv("{MARKER}") of
         "1" ->
             write_observation(os:getenv("{OBSERVATION_ENV}"), Args),
@@ -290,7 +282,7 @@ def write_archive_host(
     trampoline_observation: Path,
     compatibility_observation: Path,
     plugin_ebin: Path,
-    logger_ebin: Path,
+    logger_ebins: list[Path],
     decoy_cwd: Path,
     history: Path,
     completion: Path,
@@ -302,7 +294,8 @@ def write_archive_host(
         "-export([main/1]).\n"
         "main(Args) ->\n"
         f"  code:add_patha({erl_string(str(plugin_ebin))}),\n"
-        f"  code:add_patha({erl_string(str(logger_ebin))}),\n"
+        + "".join(f"  code:add_patha({erl_string(str(path))}),\n" for path in logger_ebins)
+        + "  rebar_log:init(standard_error, 3),\n"
         "  case os:getenv(\"REBAR3_LFE_RLWRAP_ACTIVE\") of\n"
         f"    \"1\" -> write_child(os:getenv({erl_string(OBSERVATION_ENV)}), Args);\n"
         "    false ->\n"
@@ -362,6 +355,42 @@ def pack_archive(archive_path: Path, beam: Path) -> None:
     archive_path.chmod(0o755)
 
 
+def extract_host_logging_beams(host_rebar3: Path, runtime_root: Path,
+                               evidence_path: Path) -> tuple[list[Path], dict[str, object]]:
+    members = (
+        "rebar/ebin/rebar_api.beam",
+        "rebar/ebin/rebar_log.beam",
+        "cf/ebin/cf.beam",
+        "erlware_commons/ebin/ec_cmd_log.beam",
+        "erlware_commons/ebin/ec_cnv.beam",
+    )
+    host_hash = hashlib.sha256(host_rebar3.read_bytes()).hexdigest()
+    hashes: dict[str, str] = {}
+    paths: list[Path] = []
+    with zipfile.ZipFile(host_rebar3) as archive:
+        available = set(archive.namelist())
+        missing = [member for member in members if member not in available]
+        if missing:
+            raise RuntimeError(f"installed rebar3 archive lacks required logger beams: {missing!r}")
+        for member in members:
+            target = runtime_root / member
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = archive.read(member)
+            with target.open("xb") as beam_file:
+                beam_file.write(data)
+            hashes[member] = hashlib.sha256(data).hexdigest()
+            if target.parent not in paths:
+                paths.append(target.parent)
+    evidence = {
+        "installed_escript": str(host_rebar3),
+        "installed_escript_sha256": host_hash,
+        "extracted_beams_sha256": hashes,
+    }
+    evidence_path.parent.mkdir(parents=True, exist_ok=True)
+    evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    return paths, evidence
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-root", required=True, type=Path)
@@ -371,6 +400,7 @@ def main() -> int:
     parser.add_argument("--built-source-root", required=True, type=Path)
     parser.add_argument("--source-byte-binding", required=True, type=Path)
     parser.add_argument("--plugin-ebin", required=True, type=Path)
+    parser.add_argument("--host-rebar3", required=True, type=Path)
     args = parser.parse_args()
 
     source_root = args.source_root.resolve(strict=True)
@@ -378,6 +408,7 @@ def main() -> int:
     built_root = args.built_source_root.resolve(strict=True)
     source_binding_path = args.source_byte_binding.resolve(strict=True)
     plugin_ebin = args.plugin_ebin.resolve(strict=True)
+    host_rebar3 = args.host_rebar3.resolve(strict=True)
     require(plugin_ebin.is_relative_to(scratch_root), "plugin ebin must be scratch-owned")
     require(built_root.is_relative_to(scratch_root), "built source must be scratch-owned")
     require(source_binding_path.is_relative_to(scratch_root), "binding must be scratch-owned")
@@ -392,6 +423,9 @@ def main() -> int:
         home, bin_dir, runtime_ebin = fixture / "home", fixture / "bin", fixture / "runtime-ebin"
         for owned_dir in (home, bin_dir, runtime_ebin):
             owned_dir.mkdir()
+        logger_paths, logger_hashes = extract_host_logging_beams(
+            host_rebar3, fixture / "host-logging", fixture / "evidence" / "host-logging-beams.json"
+        )
         history = home / "history with ' quote"
         completion = home / "completion with ' quote.lfe"
         history.write_text("", encoding="utf-8")
@@ -404,16 +438,6 @@ def main() -> int:
             encoding="utf-8",
         )
         rebar3_trap.chmod(0o755)
-        # Test-only logger stub; candidate resolver, marker, and launcher stay
-        # the production plugin bytes.
-        (fixture / "rebar_api.erl").write_text(
-            "-module(rebar_api).\n"
-            "-export([info/2, debug/2]).\n"
-            "info(_, _) -> ok.\n"
-            "debug(_, _) -> ok.\n",
-            encoding="utf-8",
-        )
-
         def env_for(record: Path, observation: Path) -> dict[str, str]:
             env = os.environ.copy()
             env.update({
@@ -425,17 +449,6 @@ def main() -> int:
             env.pop(MARKER, None)
             env.pop("RLWRAP_COMMAND", None)
             return env
-
-        compile_result = run_owned(
-            ["erlc", "-o", str(runtime_ebin), str(fixture / "rebar_api.erl")],
-            built_root=built_root, scratch_root=scratch_root, source_root=source_root,
-            cwd=scratch_root, branch=args.source_branch, head=args.source_head,
-            expected_files=expected_files,
-            env=env_for(fixture / "compile-record", fixture / "compile-observation"),
-            evidence_path=fixture / "evidence" / "logger-stub-compile.json",
-        )
-        require(compile_result.returncode == 0,
-                "test-only logger stub did not compile: " + compile_result.stderr)
 
         side_effect = fixture / "shell-side-effect"
         app_args = [
@@ -452,7 +465,7 @@ def main() -> int:
             record = fixture / f"{kind}-wrapper.json"
             write_runtime_files(
                 fixture, path, trampoline_observation, compatibility_observation,
-                plugin_ebin, runtime_ebin, history, completion
+                plugin_ebin, logger_paths, history, completion
             )
             write_fake_rlwrap(fake_wrapper, record)
             if trap_path is not None:
@@ -467,6 +480,9 @@ def main() -> int:
             )
             require(result.returncode == 7,
                     f"{kind}: selected script status was {result.returncode}: {result.stderr!r}")
+            logged_output = result.stdout + result.stderr
+            require("Executing: " in logged_output and "雪" in logged_output,
+                    f"{kind}: actual host DEBUG formatter omitted Unicode command argv: {logged_output!r}")
             require(not side_effect.exists(), f"{kind}: shell metacharacter had an effect")
             require(not rebar3_trap_hit.exists(), f"{kind}: PATH rebar3 trap executed")
             wrapper = json.loads(record.read_text(encoding="utf-8"))
@@ -531,7 +547,7 @@ def main() -> int:
         record = fixture / "archive-wrapper.json"
         archive_source, archive_ebin = write_archive_host(
             fixture, archive_path, trampoline_observation, compatibility_observation,
-            plugin_ebin, runtime_ebin,
+            plugin_ebin, logger_paths,
             decoy_cwd, history, completion
         )
         archive_compile = run_owned(
@@ -549,7 +565,7 @@ def main() -> int:
         cwd_decoy = decoy_cwd / "rebar3"
         cwd_decoy.write_text("#!/bin/sh\nexit 93\n", encoding="utf-8")
         cwd_decoy.chmod(0o755)
-        archive_args = ["lfe", "repl", "--prompt", "--rlwrap-active", "", "archive tail"]
+        archive_args = ["lfe", "repl", "--prompt", "--rlwrap-active", "", "雪'x", "archive tail"]
         result = run_owned(
             [escript_command, "rebar3", *archive_args],
             built_root=built_root, scratch_root=scratch_root, source_root=source_root,
@@ -559,6 +575,9 @@ def main() -> int:
             evidence_path=fixture / "evidence" / "archive-trampoline-launch.json",
         )
         require(result.returncode == 7, f"archive: status mismatch {result.returncode}: {result.stderr!r}")
+        logged_output = result.stdout + result.stderr
+        require("Executing: " in logged_output and "雪" in logged_output,
+                f"archive: actual host DEBUG formatter omitted Unicode command argv: {logged_output!r}")
         require(not rebar3_trap_hit.exists(), "archive: PATH rebar3 trap executed")
         initial = Path(str(trampoline_observation) + ".initial").read_text(encoding="utf-8").splitlines()
         require(initial[0] == "rebar3", "archive: raw initial script head was not preserved")
@@ -591,6 +610,9 @@ def main() -> int:
         passed.append(
             f"archive-cwd compatibility+trampoline (code:which="
             f"{children['compatibility']['plugin'][0]}, beam-sha256={beam_sha})"
+        )
+        passed.append(
+            "actual-host-logger=" + json.dumps(logger_hashes, sort_keys=True)
         )
         require(os.environ.get(MARKER) == original_marker, "parent marker changed")
 

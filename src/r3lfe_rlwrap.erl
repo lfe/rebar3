@@ -107,7 +107,7 @@ trampoline_via_rlwrap(State, Opts) ->
     %% We have to use the shell approach because rlwrap needs a TTY
     RlwrapCmd = build_rlwrap_command(State, Opts),
 
-    ?DEBUG("Executing: ~s", [RlwrapCmd]),
+    ?DEBUG("Executing: ~ts", [RlwrapCmd]),
 
     %% Let the shell replace itself with rlwrap. The marker belongs only to
     %% this child process tree; the caller's environment and argv stay intact.
