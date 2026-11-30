@@ -218,7 +218,14 @@ git -C "$RUN_ROOT/candidate-build" checkout --detach "$EXPECTED_REF" \
 BUILD_HEAD="$(git -C "$RUN_ROOT/candidate-build" rev-parse --verify HEAD^{commit})"
 [ "$BUILD_HEAD" = "$EXPECTED_REF" ] || { echo "detached build copy has wrong HEAD" >&2; exit 1; }
 PLUGIN_SOURCE="$RUN_ROOT/candidate-build"
-mkdir "$PLUGIN_SOURCE/include"
+for native_dir in include priv; do
+    if [ ! -d "$PLUGIN_SOURCE/$native_dir" ]; then
+        [ ! -e "$PLUGIN_SOURCE/$native_dir" ] && [ ! -L "$PLUGIN_SOURCE/$native_dir" ] || {
+            echo "unexpected detached candidate $native_dir target: $PLUGIN_SOURCE/$native_dir" >&2; exit 1;
+        }
+        mkdir "$PLUGIN_SOURCE/$native_dir"
+    fi
+done
 [ -z "$(git -C "$PLUGIN_SOURCE" status --porcelain=v1 --untracked-files=all)" ] || {
     echo "empty native include directory changed detached candidate source bytes" >&2; exit 1;
 }
@@ -301,29 +308,40 @@ prepare_generated() {
         "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
     run_escript "$project" "$label-assert-pin" "$HELPER" assert-pin \
         "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
-    prepare_owned_app_include_dirs "$project"
+    prepare_owned_app_alias_dirs "$project"
 }
 
-prepare_owned_app_include_dirs() {
-    local project="$1" app_src app_root resolved
+prepare_owned_app_alias_dirs() {
+    local project="$1" app_src app_root resolved directory
     while IFS= read -r -d '' app_src; do
         app_root="$(dirname "$(dirname "$app_src")")"
         case "$app_root" in
             "$RUN_ROOT"/*) ;;
             *) echo "generated application root escapes owned scratch: $app_root" >&2; return 1 ;;
         esac
-        if [ ! -d "$app_root/include" ]; then
-            [ ! -e "$app_root/include" ] && [ ! -L "$app_root/include" ] || {
-                echo "unexpected generated include target: $app_root/include" >&2; return 1;
-            }
-            mkdir "$app_root/include"
-        fi
-        [ ! -L "$app_root/include" ] || { echo "generated include directory is a symlink: $app_root/include" >&2; return 1; }
-        resolved="$(cd "$app_root/include" && pwd -P)"
-        case "$resolved" in
-            "$RUN_ROOT"/*) ;;
-            *) echo "generated include directory escapes owned scratch: $resolved" >&2; return 1 ;;
-        esac
+        for directory in include priv; do
+            if [ -L "$app_root/$directory" ]; then
+                resolved="$(realpath "$app_root/$directory")" || {
+                    echo "generated $directory link is broken: $app_root/$directory" >&2; return 1;
+                }
+                case "$resolved" in
+                    "$RUN_ROOT"/*) continue ;;
+                    *) echo "generated $directory link escapes owned scratch: $resolved" >&2; return 1 ;;
+                esac
+            fi
+            if [ ! -d "$app_root/$directory" ]; then
+                [ ! -e "$app_root/$directory" ] || {
+                    echo "unexpected generated $directory target: $app_root/$directory" >&2; return 1;
+                }
+                mkdir "$app_root/$directory"
+            fi
+            [ ! -L "$app_root/$directory" ] || { echo "generated $directory directory is a symlink: $app_root/$directory" >&2; return 1; }
+            resolved="$(cd "$app_root/$directory" && pwd -P)"
+            case "$resolved" in
+                "$RUN_ROOT"/*) ;;
+                *) echo "generated $directory directory escapes owned scratch: $resolved" >&2; return 1 ;;
+            esac
+        done
     done < <(find "$project" -type f -name '*.app.src' -print0)
 }
 

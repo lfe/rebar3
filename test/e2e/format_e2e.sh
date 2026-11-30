@@ -104,7 +104,7 @@ assert_diff() {
 # ---- Create fixture project --------------------------------------------------
 
 echo "==> Creating fixture project in $E2E_TMP"
-mkdir -p "$E2E_TMP/src" "$E2E_TMP/include"
+mkdir -p "$E2E_TMP/src" "$E2E_TMP/include" "$E2E_TMP/priv"
 
 cat > "$E2E_TMP/src/e2efmtapp.app.src" <<'APPSRC'
 {application, e2efmtapp, [
