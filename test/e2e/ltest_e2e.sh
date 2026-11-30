@@ -137,35 +137,35 @@ EOF
 (defmodule e2e_unit_pass (behaviour ltest-unit))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-pass\n" '(append)))
+  (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-pass\n" '(append))
   (is-equal 2 (+ 1 1)))
 EOF
     cat > "$dir/test/e2e_unit_fail.lfe" <<'EOF'
 (defmodule e2e_unit_fail (behaviour ltest-unit))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-fail\n" '(append)))
+  (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-fail\n" '(append))
   (is-equal 1 2))
 EOF
     cat > "$dir/test/e2e_unit_skip.lfe" <<'EOF'
 (defmodule e2e_unit_skip (behaviour ltest-unit) (export all))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftestskip marker
-  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-skip-body-must-not-run\n" '(append)))
+  (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-skip-body-must-not-run\n" '(append))
   (is 'true))
 EOF
     cat > "$dir/test/e2e_system.lfe" <<'EOF'
 (defmodule e2e_system (behaviour ltest-system))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: system\n" '(append)))
+  (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: system\n" '(append))
   (is 'true))
 EOF
     cat > "$dir/test/e2e_integration.lfe" <<'EOF'
 (defmodule e2e_integration (behaviour ltest-integration))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: integration\n" '(append)))
+  (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: integration\n" '(append))
   (is 'true))
 EOF
     printf '%s' "$dir"
