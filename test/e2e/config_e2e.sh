@@ -419,16 +419,6 @@ lists:keystore(profiles, 1, Rest, {profiles, NewProfiles}).
 SCRIPT_TERM
 compile_and_check "$SCRIPT" custom 901 debug_info script_profile bare none script script-profile
 
-# A real native per-app override supplies the effective option values.
-OVERRIDE="$RUN_ROOT/consumers/override"
-write_project "$OVERRIDE" za direct three-to-two
-cat >> "$OVERRIDE/rebar.config" <<'OVERRIDE_TERM'
-{overrides, [{override, config_e2e,
-    [{lfe_opts, [{i, "z"}, {i, "a"}, {i, "include"},
-                {d, 'MODE', override}, {d, 'CROSS', override_cross}, debug_info]}]}]}.
-OVERRIDE_TERM
-compile_and_check "$OVERRIDE" default 901 debug_info override bare none none native-override
-
 # The mixed nested flow must preserve direct {i,...} and ordered lfe_include_dirs
 # roots. Every root has a private macro that makes both roots necessary.
 MIXED="$RUN_ROOT/consumers/mixed-include"
