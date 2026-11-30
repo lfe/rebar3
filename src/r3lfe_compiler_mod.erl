@@ -190,8 +190,12 @@ compile(Source, OutMappings, _Dict, Opts) ->
             [filename:join(AppDir0, "include"), AppDir0,
              filename:dirname(AppDir0)];
         _ ->
-            r3lfe_config:get_include_dirs(AppInfo) ++
-                [filename:dirname(rebar_app_info:dir(AppInfo))]
+            AppDir = rebar_app_info:dir(AppInfo),
+            r3lfe_config:normalize_include_dirs(
+                AppDir,
+                r3lfe_config:get_include_dirs(AppInfo) ++
+                    [filename:dirname(AppDir)]
+            )
     end,
     IncludeOpts = [{i, Dir} || Dir <- IncludeDirs],
     FinalOpts = BaseLfeOpts ++ IncludeOpts,

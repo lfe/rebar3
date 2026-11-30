@@ -23,37 +23,29 @@
 %% API functions
 %%====================================================================
 
-%% @doc Get LFE compiler options from rebar state/app config
+%% @doc Get LFE compiler options from an actual rebar state or app info value.
+%%
+%% The native rebar value owns profile, script, override and per-app
+%% configuration evaluation.  The plugin only resolves the compiler options
+%% needed by LFE, preserving the established defaults < lfe_opts < erl_opts
+%% precedence. Unsupported values, including malformed native record tuples,
+%% raise `badarg`.
 -spec get_lfe_opts(rebar_app_info:t() | rebar_state:t()) -> [term()].
-get_lfe_opts(AppInfo) when is_tuple(AppInfo) ->
-    AppDir = rebar_app_info:dir(AppInfo),
-
-    case rebar_app_info:opts(AppInfo) of
+get_lfe_opts(Value) ->
+    {Opts, AppDir, Kind, Default, Profiles} = native_config(Value),
+    case Opts of
         undefined ->
             ?DEFAULT_LFE_OPTS;
-        Opts ->
-            %% First try to get options from the app's own rebar.config
-            %% This is critical for dependencies that have their own erl_opts
-            {LfeOpts, ErlOpts} = case read_app_config(AppDir) of
-                {ok, AppConfig} ->
-                    %% Use the app's own config if available
-                    AppLfeOpts = proplists:get_value(lfe_opts, AppConfig, []),
-                    AppErlOpts = proplists:get_value(erl_opts, AppConfig, []),
-                    {AppLfeOpts, AppErlOpts};
-                error ->
-                    %% Fallback to rebar3's merged opts
-                    MergedLfeOpts = rebar_opts:get(Opts, lfe_opts, []),
-                    MergedErlOpts = rebar_opts:get(Opts, erl_opts, []),
-                    {MergedLfeOpts, MergedErlOpts}
-            end,
-
-            merge_opts(?DEFAULT_LFE_OPTS, LfeOpts ++ ErlOpts)
-    end;
-get_lfe_opts(State) ->
-    Opts = rebar_state:opts(State),
-    LfeOpts = rebar_opts:get(Opts, lfe_opts, []),
-    ErlOpts = rebar_opts:get(Opts, erl_opts, []),
-    merge_opts(?DEFAULT_LFE_OPTS, LfeOpts ++ ErlOpts).
+        _ ->
+            LfeOpts0 = rebar_opts:get(Opts, lfe_opts, []),
+            ErlOpts = rebar_opts:get(Opts, erl_opts, []),
+            LfeOpts1 = resolve_profile_collisions(
+                Value, Kind, Opts, Default, Profiles, LfeOpts0
+            ),
+            LfeOpts = normalize_direct_include_opts(AppDir, LfeOpts1),
+            Merged = merge_opts(?DEFAULT_LFE_OPTS, LfeOpts ++ ErlOpts),
+            normalize_direct_include_opts(AppDir, Merged)
+    end.
 
 %% @doc Get source directories for an application
 -spec get_src_dirs(rebar_app_info:t()) -> [file:filename()].
@@ -64,7 +56,7 @@ get_src_dirs(AppInfo) ->
     %% Get additional source directories from config
     ExtraDirs = rebar_dir:src_dirs(Opts, []),
 
-    %% Normalize and return absolute paths
+    %% Normalize and return absolute paths in configured order
     normalize_src_dirs(AppDir, [?DEFAULT_SRC_DIR | ExtraDirs]).
 
 %% @doc Get include directories for an application
@@ -92,87 +84,245 @@ get_first_files(AppInfo) ->
     RelativeFiles = rebar_opts:get(Opts, lfe_first_files, []),
     [filename:join(AppDir, File) || File <- RelativeFiles].
 
-%% @doc Check if verbose output is enabled
+%% @doc Check if verbose output is enabled for a native state or app info value.
+%% Unsupported values raise `badarg`.
 -spec is_verbose(rebar_app_info:t() | rebar_state:t()) -> boolean().
-is_verbose(AppInfo) when is_tuple(AppInfo) ->
-    Opts = case rebar_app_info:opts(AppInfo) of
-        undefined -> rebar_opts:new();
-        O -> O
-    end,
-    lists:member(verbose, get_lfe_opts(AppInfo)) orelse
-        rebar_opts:get(Opts, verbose, false);
-is_verbose(State) ->
-    lists:member(verbose, get_lfe_opts(State)).
-
-%% @doc Merge compiler options, with later options taking precedence
--spec merge_opts([term()], [term()]) -> [term()].
-merge_opts(Defaults, Overrides) ->
-    %% Build a map of options, later entries override earlier ones
-    %% Special handling for tuples (like {i, Dir}, {outdir, Dir})
-    Merged = lists:foldl(
-        fun(Opt, Acc) ->
-            Key = option_key(Opt),
-            maps:put(Key, Opt, Acc)
-        end,
-        maps:new(),
-        Defaults ++ Overrides
-    ),
-    maps:values(Merged).
-
-%%====================================================================
-%% Internal functions
-%%====================================================================
-
-%% @doc Read an application's rebar.config file
--spec read_app_config(file:filename()) -> {ok, [term()]} | error.
-read_app_config(AppDir) ->
-    ConfigFile = filename:join(AppDir, "rebar.config"),
-    case filelib:is_file(ConfigFile) of
-        true ->
-            case file:consult(ConfigFile) of
-                {ok, Config} ->
-                    {ok, Config};
-                {error, Reason} ->
-                    ?DEBUG("Failed to read ~s: ~p", [ConfigFile, Reason]),
-                    error
-            end;
-        false ->
-            error
+is_verbose(Value) ->
+    {Opts, _AppDir, _Kind, _Default, _Profiles} = native_config(Value),
+    case Opts of
+        undefined -> false;
+        _ ->
+            lists:member(verbose, get_lfe_opts(Value)) orelse
+                rebar_opts:get(Opts, verbose, false) =:= true
     end.
 
-%% @doc Extract a key from an option for deduplication
--spec option_key(term()) -> term().
-option_key({Key, _Value}) -> Key;
-option_key(Atom) when is_atom(Atom) -> Atom;
-option_key(Other) -> Other.
+%% @doc Merge compiler options using the known compiler-option semantics.
+%% Includes remain ordered and multi-valued; macro definitions replace only a
+%% prior definition with the same name; known singleton groups are last-wins.
+-spec merge_opts([term()], [term()]) -> [term()].
+merge_opts(Defaults, Overrides) ->
+    lists:foldl(fun merge_option/2, [], Defaults ++ Overrides).
 
-%% @doc Normalize source directories to absolute paths
--spec normalize_src_dirs(file:filename(), [file:filename()]) -> [file:filename()].
+%%====================================================================
+%% Native configuration and profile collision resolution
+%%====================================================================
+
+%% Do not infer the record owner from tuple-ness: both native types are tuples.
+%% The installed supported SDK's record tags are state_t and app_info_t, and
+%% their owning modules provide the accessors used below.
+-spec native_config(rebar_app_info:t() | rebar_state:t()) ->
+    {term(), file:filename() | undefined, app | state, term(), [atom()]}.
+native_config(Value) when is_tuple(Value), tuple_size(Value) > 0 ->
+    case element(1, Value) of
+        app_info_t ->
+            {native_getter(fun rebar_app_info:opts/1, Value),
+             rebar_app_info:dir(Value), app,
+             rebar_app_info:default(Value), rebar_app_info:profiles(Value)};
+        state_t ->
+            {native_getter(fun rebar_state:opts/1, Value),
+             rebar_state:dir(Value), state,
+             rebar_state:default(Value), rebar_state:current_profiles(Value)};
+        _ ->
+            erlang:error(badarg, [Value])
+    end;
+native_config(Value) ->
+    erlang:error(badarg, [Value]).
+
+%% This catch is deliberately limited to the native accessor's verified
+%% function_clause for a malformed tuple carrying one of the known tags.
+native_getter(Getter, Value) ->
+    try Getter(Value)
+    catch
+        error:function_clause -> erlang:error(badarg, [Value])
+    end.
+
+resolve_profile_collisions(_Value, _Kind, _Opts, _Default, _Profiles, LfeOpts)
+  when not is_list(LfeOpts) ->
+    LfeOpts;
+resolve_profile_collisions(Value, Kind, Opts, Default, Profiles, LfeOpts) ->
+    Replayed = apply_native_profiles(
+        Kind, Value, Opts, Default, Profiles, false
+    ),
+    ReplayedLfe = rebar_opts:get(Replayed, lfe_opts, []),
+    case ReplayedLfe =:= LfeOpts of
+        false ->
+            %% The caller set effective options after profile application.
+            %% The value supplied by rebar is authoritative in that case.
+            LfeOpts;
+        true ->
+            ProjectedOpts = project_lfe_layers(Opts),
+            ProjectedDefault = project_lfe_layers(Default),
+            Shadow = apply_native_profiles(
+                Kind, Value, ProjectedOpts, ProjectedDefault, Profiles, true
+            ),
+            ShadowErlOpts = rebar_opts:get(Shadow, erl_opts, []),
+            filter_shadow_winners(LfeOpts, merge_opts([], ShadowErlOpts))
+    end.
+
+apply_native_profiles(app, Value, Opts, Default, Profiles, _ResetProfiles) ->
+    AppInfo0 = rebar_app_info:opts(Value, Opts),
+    AppInfo1 = rebar_app_info:default(AppInfo0, Default),
+    AppInfo2 = rebar_app_info:profiles(AppInfo1, [default]),
+    Applied = rebar_app_info:apply_profiles(AppInfo2, Profiles),
+    rebar_app_info:opts(Applied);
+apply_native_profiles(state, Value, Opts, Default, Profiles, _ResetProfiles) ->
+    State0 = rebar_state:opts(Value, Opts),
+    State1 = rebar_state:default(State0, Default),
+    State2 = rebar_state:current_profiles(State1, [default]),
+    Applied = rebar_state:apply_profiles(State2, Profiles),
+    rebar_state:opts(Applied).
+
+project_lfe_layers(undefined) ->
+    undefined;
+project_lfe_layers(Opts) ->
+    ProjectedProfiles = [
+        {Profile, project_profile_bag(Bag)}
+        || {Profile, Bag} <- rebar_opts:get(Opts, profiles, [])
+    ],
+    BaseLfe = rebar_opts:get(Opts, lfe_opts, undefined),
+    BaseErl = rebar_opts:get(Opts, erl_opts, []),
+    ProjectedBase = case BaseLfe of
+        undefined -> BaseErl;
+        _ -> BaseLfe ++ BaseErl
+    end,
+    rebar_opts:set(
+        rebar_opts:set(Opts, erl_opts, ProjectedBase),
+        profiles,
+        ProjectedProfiles
+    ).
+
+project_profile_bag(Bag) ->
+    ProfileOpts = dict:from_list(Bag),
+    Lfe = rebar_opts:get(ProfileOpts, lfe_opts, undefined),
+    Erl = rebar_opts:get(ProfileOpts, erl_opts, []),
+    Projected = case Lfe of
+        undefined -> Erl;
+        _ -> Lfe ++ Erl
+    end,
+    dict:to_list(rebar_opts:set(ProfileOpts, erl_opts, Projected)).
+
+filter_shadow_winners(LfeOpts, ShadowOpts) ->
+    Winners = [Opt || Opt <- ShadowOpts, is_known_winner_option(Opt)],
+    lists:filter(
+        fun(Opt) ->
+            case winner_key(Opt) of
+                none -> true;
+                Key ->
+                    lists:any(fun(Winner) -> winner_key(Winner) =:= Key andalso
+                        canonical_option(Winner) =:= canonical_option(Opt)
+                    end, Winners)
+            end
+        end,
+        LfeOpts
+    ).
+
+is_known_winner_option(Opt) ->
+    winner_key(Opt) =/= none.
+
+%%====================================================================
+%% Ordered option merge and path normalization
+%%====================================================================
+
+merge_option(Opt0, Acc) ->
+    Opt = canonical_option(Opt0),
+    case option_group(Opt) of
+        include ->
+            case lists:any(fun(Existing) -> same_include(Existing, Opt) end, Acc) of
+                true -> Acc;
+                false -> Acc ++ [Opt]
+            end;
+        none ->
+            case lists:member(Opt, Acc) of
+                true -> Acc;
+                false -> Acc ++ [Opt]
+            end;
+        Group ->
+            [Existing || Existing <- Acc, option_group(Existing) =/= Group] ++ [Opt]
+    end.
+
+option_group({i, _Dir}) -> include;
+option_group([i, _Dir]) -> include;
+option_group({d, Name}) -> {define, Name};
+option_group({d, Name, _Value}) -> {define, Name};
+option_group({outdir, _}) -> outdir;
+option_group({source, _}) -> source;
+option_group(debug_info) -> debug_info;
+option_group(no_debug_info) -> debug_info;
+option_group('debug-info') -> debug_info;
+option_group({debug_info, _}) -> debug_info;
+option_group({debug_info_key, _}) -> debug_info;
+option_group(Opt) ->
+    case winner_key(Opt) of
+        none -> none;
+        Group -> Group
+    end.
+
+winner_key({d, Name}) -> {define, Name};
+winner_key({d, Name, _Value}) -> {define, Name};
+winner_key({outdir, _}) -> outdir;
+winner_key({source, _}) -> source;
+winner_key(debug_info) -> debug_info;
+winner_key(no_debug_info) -> debug_info;
+winner_key('debug-info') -> debug_info;
+winner_key({debug_info, _}) -> debug_info;
+winner_key({debug_info_key, _}) -> debug_info;
+winner_key(_) -> none.
+
+canonical_option('debug-info') -> debug_info;
+canonical_option(Opt) -> Opt.
+
+same_include({i, A}, {i, B}) -> A =:= B;
+same_include([i, A], [i, B]) -> A =:= B;
+same_include({i, A}, [i, B]) -> A =:= B;
+same_include([i, A], {i, B}) -> A =:= B;
+same_include(_, _) -> false.
+
+normalize_direct_include_opts(undefined, Opts) ->
+    [canonical_option(Opt) || Opt <- Opts];
+normalize_direct_include_opts(AppDir, Opts) ->
+    {Normalized, _Seen} = lists:foldl(
+        fun(Opt0, {Acc, Seen}) ->
+            Opt = canonical_option(Opt0),
+            case include_option(Opt) of
+                {yes, Shape, Dir} ->
+                    AbsDir = filename:absname(Dir, AppDir),
+                    Key = {i, AbsDir},
+                    case lists:member(Key, Seen) of
+                        true -> {Acc, Seen};
+                        false ->
+                            NormalizedOpt = case Shape of
+                                tuple -> {i, AbsDir};
+                                list -> [i, AbsDir]
+                            end,
+                            {Acc ++ [NormalizedOpt], [Key | Seen]}
+                    end;
+                no -> {Acc ++ [Opt], Seen}
+            end
+        end,
+        {[], []},
+        Opts
+    ),
+    Normalized.
+
+include_option({i, Dir}) -> {yes, tuple, Dir};
+include_option([i, Dir]) -> {yes, list, Dir};
+include_option(_) -> no.
+
 normalize_src_dirs(AppDir, Dirs) ->
-    AbsDirs = [begin
-        AbsPath = filename:absname(Dir, AppDir),
-        case filelib:is_dir(AbsPath) of
-            true -> AbsPath;
-            false ->
-                ?DEBUG("Source directory does not exist: ~s", [AbsPath]),
-                AbsPath  % Return anyway, might be created later
-        end
-    end || Dir <- Dirs],
+    stable_unique([filename:absname(Dir, AppDir) || Dir <- Dirs]).
 
-    %% Remove duplicates while preserving order
-    lists:usort(AbsDirs).
-
-%% @doc Normalize include directories to absolute paths
--spec normalize_include_dirs(file:filename(), [file:filename()]) -> [file:filename()].
 normalize_include_dirs(AppDir, Dirs) ->
-    AbsDirs = [begin
-        AbsPath = filename:absname(Dir, AppDir),
-        case filelib:is_dir(AbsPath) of
-            true -> AbsPath;
-            false ->
-                ?DEBUG("Include directory does not exist: ~s", [AbsPath]),
-                AbsPath
-        end
-    end || Dir <- Dirs],
+    stable_unique([filename:absname(Dir, AppDir) || Dir <- Dirs]).
 
-    lists:usort(AbsDirs).
+stable_unique(Items) ->
+    {Rev, _Seen} = lists:foldl(
+        fun(Item, {Acc, Seen}) ->
+            case lists:member(Item, Seen) of
+                true -> {Acc, Seen};
+                false -> {[Item | Acc], [Item | Seen]}
+            end
+        end,
+        {[], []},
+        Items
+    ),
+    lists:reverse(Rev).

@@ -25,6 +25,7 @@
     compile_alternative_format/1,
     compile_file_errors_format/1,
     build_compiler_opts_removes_conflicts/1,
+    build_compiler_opts_preserves_repeated_options/1,
     option_key_extraction/1,
     format_warning_item_variants/1,
     format_error_item_variants/1,
@@ -50,6 +51,7 @@ all() ->
         compile_alternative_format,
         compile_file_errors_format,
         build_compiler_opts_removes_conflicts,
+        build_compiler_opts_preserves_repeated_options,
         option_key_extraction,
         format_warning_item_variants,
         format_error_item_variants,
@@ -304,6 +306,18 @@ option_key_extraction(_Config) ->
     ?assert(lists:member(verbose, BuiltOpts)),
     ?assert(lists:member(debug_info, BuiltOpts)),
 
+    ok.
+
+build_compiler_opts_preserves_repeated_options(_Config) ->
+    Source = "/src/module.lfe",
+    Repeated = [
+        {i, "/z-first"}, {i, "/a-second"},
+        {d, 'FIRST'}, {d, 'SECOND'},
+        {parse_transform, first}, {parse_transform, second}
+    ],
+    BuiltOpts = r3lfe_compile_worker:build_compiler_opts(Source, "/out", Repeated),
+    ?assertEqual(Repeated, lists:sublist(BuiltOpts, length(Repeated))),
+    ?assertEqual({i, "/src"}, lists:last(BuiltOpts)),
     ok.
 
 format_warning_item_variants(_Config) ->

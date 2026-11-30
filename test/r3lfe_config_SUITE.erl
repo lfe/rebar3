@@ -25,12 +25,19 @@
     normalize_src_dirs/1,
     get_lfe_opts_with_erl_opts/1,
     get_lfe_opts_from_state/1,
+    get_lfe_opts_native_profile_collisions/1,
+    get_lfe_opts_post_profile_setter/1,
+    get_lfe_opts_direct_include_paths/1,
+    get_lfe_opts_state_profile_collision/1,
+    get_lfe_opts_uses_supplied_opts/1,
+    unsupported_native_values_raise_badarg/1,
     get_src_dirs_normalization/1,
     get_include_dirs_nonexistent/1,
     get_first_files_absolute_paths/1,
     is_verbose_from_lfe_opts/1,
     is_verbose_from_rebar_opts/1,
     merge_opts_complex/1,
+    merge_opts_semantics/1,
     normalize_include_dirs_relative/1,
     get_out_dir_returns_ebin/1,
     is_verbose_with_undefined_opts/1,
@@ -56,12 +63,19 @@ all() ->
         normalize_src_dirs,
         get_lfe_opts_with_erl_opts,
         get_lfe_opts_from_state,
+        get_lfe_opts_native_profile_collisions,
+        get_lfe_opts_post_profile_setter,
+        get_lfe_opts_direct_include_paths,
+        get_lfe_opts_state_profile_collision,
+        get_lfe_opts_uses_supplied_opts,
+        unsupported_native_values_raise_badarg,
         get_src_dirs_normalization,
         get_include_dirs_nonexistent,
         get_first_files_absolute_paths,
         is_verbose_from_lfe_opts,
         is_verbose_from_rebar_opts,
         merge_opts_complex,
+        merge_opts_semantics,
         normalize_include_dirs_relative,
         get_out_dir_returns_ebin,
         is_verbose_with_undefined_opts,
@@ -249,31 +263,143 @@ get_lfe_opts_with_erl_opts(Config) ->
     ok.
 
 get_lfe_opts_from_state(_Config) ->
-    %% This test verifies that get_lfe_opts can handle State objects
-    %% However, due to record type ambiguity, we verify the fallback works
+    %% Exercise the actual state_t API and its owning accessors.
     State = rebar_state:new(),
     Opts = rebar_state:opts(State),
 
     Opts1 = rebar_opts:set(Opts, lfe_opts, [verbose]),
     State1 = rebar_state:opts(State, Opts1),
+    LfeOpts = r3lfe_config:get_lfe_opts(State1),
+    ?assert(lists:member(verbose, LfeOpts)),
+    ?assert(r3lfe_config:is_verbose(State1)),
+    StateOpts2 = rebar_opts:set(Opts1, verbose, true),
+    State2 = rebar_state:opts(State1, StateOpts2),
+    ?assert(r3lfe_config:is_verbose(State2)),
+    ok.
 
-    %% get_lfe_opts should handle state by falling through to the second clause
-    %% The function uses pattern matching and will call rebar_state:opts
-    LfeOpts = try
-        r3lfe_config:get_lfe_opts(State1)
-    catch
-        error:function_clause ->
-            %% If we can't distinguish State from AppInfo by tuple check alone,
-            %% that's expected - the function tries rebar_app_info:opts first
-            %% and will fail, then we can just get opts directly
-            Opts2 = rebar_state:opts(State1),
-            LfeOptsRaw = rebar_opts:get(Opts2, lfe_opts, []),
-            ErlOptsRaw = rebar_opts:get(Opts2, erl_opts, []),
-            r3lfe_config:merge_opts([return, verbose], LfeOptsRaw ++ ErlOptsRaw)
-    end,
+get_lfe_opts_state_profile_collision(Config) ->
+    TestDir = ?config(test_dir, Config),
+    State0 = rebar_state:new([
+        {lfe_opts, [no_debug_info, {d, mode, base}, {i, "base"}]},
+        {profiles, [{custom, [{lfe_opts, [debug_info, {d, mode, profile}, {i, "profile"}]}]}]}
+    ]),
+    State1 = rebar_state:dir(State0, TestDir),
+    State2 = rebar_state:apply_profiles(State1, [default, custom]),
+    Effective = r3lfe_config:get_lfe_opts(State2),
+    ?assert(lists:member(debug_info, Effective)),
+    ?assertNot(lists:member(no_debug_info, Effective)),
+    ?assert(lists:member({d, mode, profile}, Effective)),
+    ?assertNot(lists:member({d, mode, base}, Effective)),
+    ?assertEqual(
+        [filename:absname("profile", TestDir), filename:absname("base", TestDir)],
+        [Dir || {i, Dir} <- Effective]
+    ),
+    ok.
 
-    ?assert(is_list(LfeOpts)),
+get_lfe_opts_uses_supplied_opts(Config) ->
+    TestDir = ?config(test_dir, Config),
+    {ok, RootInfo0} = rebar_app_info:new(root_app, "0.1.0", TestDir),
+    RootDir = filename:join(TestDir, "root_app"),
+    DepDir = filename:join(TestDir, "dep_app"),
+    ok = filelib:ensure_dir(filename:join(RootDir, "dummy")),
+    ok = filelib:ensure_dir(filename:join(DepDir, "dummy")),
+    ok = file:write_file(filename:join(RootDir, "rebar.config"),
+        "{lfe_opts, [no_debug_info, {d, origin, raw_root}]} .\n"),
+    ok = file:write_file(filename:join(DepDir, "rebar.config"),
+        "{lfe_opts, [no_debug_info, {d, origin, raw_dep}]} .\n"),
+    RootOpts = rebar_opts:set(rebar_app_info:opts(RootInfo0), lfe_opts,
+        [{i, "include"}, {d, origin, supplied_root}]),
+    RootInfo = rebar_app_info:opts(rebar_app_info:dir(RootInfo0, RootDir), RootOpts),
+    {ok, DepInfo0} = rebar_app_info:new(dep_app, "0.1.0", DepDir),
+    DepOpts = rebar_opts:set(rebar_app_info:opts(DepInfo0), lfe_opts,
+        [{i, "include"}, {d, origin, supplied_dep}]),
+    DepInfo = rebar_app_info:opts(DepInfo0, DepOpts),
+    RootEffective = r3lfe_config:get_lfe_opts(RootInfo),
+    DepEffective = r3lfe_config:get_lfe_opts(DepInfo),
+    ?assert(lists:member({d, origin, supplied_root}, RootEffective)),
+    ?assertNot(lists:member({d, origin, raw_root}, RootEffective)),
+    ?assert(lists:member({d, origin, supplied_dep}, DepEffective)),
+    ?assertNot(lists:member({d, origin, raw_dep}, DepEffective)),
+    ?assertEqual(filename:absname("include", RootDir), proplists:get_value(i,
+        [Option || Option = {i, _} <- RootEffective])),
+    ?assertEqual(filename:absname("include", DepDir), proplists:get_value(i,
+        [Option || Option = {i, _} <- DepEffective])),
+    ok.
 
+get_lfe_opts_native_profile_collisions(Config) ->
+    TestDir = ?config(test_dir, Config),
+    {ok, AppInfo0} = rebar_app_info:new(profile_app, "0.1.0", TestDir),
+    Cases = [
+        {[no_debug_info, {d, mode, base}, {i, "base"}],
+         [debug_info, {d, mode, profile}, {i, "profile"}], debug_info},
+        {[debug_info, {d, mode, base}, {i, "base"}],
+         [no_debug_info, {d, mode, profile}, {i, "profile"}], no_debug_info}
+    ],
+    lists:foreach(
+        fun({Base, Profile, WinningFlag}) ->
+            ConfigTerms = [
+                {lfe_opts, Base},
+                {profiles, [{custom, [{lfe_opts, Profile}]}]}
+            ],
+            AppInfo1 = rebar_app_info:update_opts(AppInfo0, dict:new(), ConfigTerms),
+            AppInfo2 = rebar_app_info:apply_profiles(AppInfo1, [default, custom]),
+            Effective = r3lfe_config:get_lfe_opts(AppInfo2),
+            ?assert(lists:member(WinningFlag, Effective)),
+            LosingFlag = case WinningFlag of debug_info -> no_debug_info; _ -> debug_info end,
+            ?assertNot(lists:member(LosingFlag, Effective)),
+            ?assert(lists:member({d, mode, profile}, Effective)),
+            ?assertNot(lists:member({d, mode, base}, Effective)),
+            IncludeDirs = [Dir || {i, Dir} <- Effective],
+            ?assertEqual(
+                [filename:absname("profile", TestDir), filename:absname("base", TestDir)],
+                IncludeDirs
+            )
+        end,
+        Cases
+    ),
+    ok.
+
+get_lfe_opts_post_profile_setter(Config) ->
+    TestDir = ?config(test_dir, Config),
+    {ok, AppInfo0} = rebar_app_info:new(profile_app, "0.1.0", TestDir),
+    ConfigTerms = [
+        {lfe_opts, [no_debug_info, {d, mode, base}]},
+        {profiles, [{custom, [{lfe_opts, [debug_info, {d, mode, profile}]}]}]}
+    ],
+    AppInfo1 = rebar_app_info:update_opts(AppInfo0, dict:new(), ConfigTerms),
+    AppInfo2 = rebar_app_info:apply_profiles(AppInfo1, [default, custom]),
+    NativeOpts = rebar_app_info:opts(AppInfo2),
+    AppInfo3 = rebar_app_info:opts(
+        AppInfo2,
+        rebar_opts:set(NativeOpts, lfe_opts, [debug_info, {d, mode, manual}])
+    ),
+    Effective = r3lfe_config:get_lfe_opts(AppInfo3),
+    ?assert(lists:member(debug_info, Effective)),
+    ?assertNot(lists:member(no_debug_info, Effective)),
+    ?assert(lists:member({d, mode, manual}, Effective)),
+    ok.
+
+get_lfe_opts_direct_include_paths(Config) ->
+    TestDir = ?config(test_dir, Config),
+    {ok, AppInfo0} = rebar_app_info:new(include_app, "0.1.0", TestDir),
+    NativeOpts0 = rebar_app_info:opts(AppInfo0),
+    NativeOpts1 = rebar_opts:set(NativeOpts0, lfe_opts,
+        [{i, "z-first"}, {i, "a-second"}, {i, "z-first"}]),
+    NativeOpts2 = rebar_opts:set(NativeOpts1, erl_opts, [{i, "erl-last"}]),
+    Effective = r3lfe_config:get_lfe_opts(rebar_app_info:opts(AppInfo0, NativeOpts2)),
+    ?assertEqual(
+        [filename:absname("z-first", TestDir),
+         filename:absname("a-second", TestDir),
+         filename:absname("erl-last", TestDir)],
+        [Dir || {i, Dir} <- Effective]
+    ),
+    ok.
+
+unsupported_native_values_raise_badarg(_Config) ->
+    ?assertError(badarg, r3lfe_config:get_lfe_opts(not_a_native_value)),
+    ?assertError(badarg, r3lfe_config:is_verbose({unknown, record})),
+    ?assertError(badarg, r3lfe_config:get_lfe_opts({state_t})),
+    ?assertError(badarg, r3lfe_config:is_verbose({app_info_t})),
     ok.
 
 get_src_dirs_normalization(Config) ->
@@ -378,11 +504,26 @@ merge_opts_complex(_Config) ->
     {outdir, OutDir} = lists:keyfind(outdir, 1, Merged),
     ?assertEqual("/override", OutDir),
 
-    %% Should have all unique options
-    ?assert(lists:member(verbose, Merged)),
-    ?assert(lists:member(debug_info, Merged)),
-    ?assert(lists:member(warnings_as_errors, Merged)),
+    ?assertEqual(
+        [verbose, {i, "/default/include"}, debug_info, {outdir, "/override"},
+         {i, "/override/include"}, warnings_as_errors],
+        Merged
+    ),
 
+    ok.
+
+merge_opts_semantics(_Config) ->
+    Merged = r3lfe_config:merge_opts(
+        [debug_info, {d, first}, {d, mode, base}, {i, "z"},
+         {parse_transform, first}, {parse_transform, second}],
+        [no_debug_info, {d, second}, {d, mode, profile}, {i, "a"}, debug_info]
+    ),
+    ?assertEqual(
+        [{d, first}, {i, "z"}, {parse_transform, first}, {parse_transform, second},
+         {d, second}, {d, mode, profile}, {i, "a"}, debug_info],
+        Merged
+    ),
+    ?assertEqual([debug_info], r3lfe_config:merge_opts([], ['debug-info'])),
     ok.
 
 normalize_include_dirs_relative(Config) ->
@@ -419,26 +560,15 @@ get_out_dir_returns_ebin(_Config) ->
     ok.
 
 is_verbose_with_undefined_opts(_Config) ->
-    %% Test is_verbose when opts are undefined
-    {ok, AppInfo} = rebar_app_info:new(testapp, "1.0.0", "/tmp/test"),
-
-    %% AppInfo with undefined opts should handle gracefully
-    Result = r3lfe_config:is_verbose(AppInfo),
-
-    %% Should return false (not crash)
-    ?assertEqual(false, Result),
+    {ok, AppInfo0} = rebar_app_info:new(testapp, "1.0.0", "/tmp/test"),
+    ?assertEqual(false, r3lfe_config:is_verbose(rebar_app_info:opts(AppInfo0, undefined))),
 
     ok.
 
 get_lfe_opts_with_undefined_opts(_Config) ->
-    %% Test get_lfe_opts when opts are undefined
-    {ok, AppInfo} = rebar_app_info:new(testapp, "1.0.0", "/tmp/test"),
-
-    %% Should return defaults
-    Opts = r3lfe_config:get_lfe_opts(AppInfo),
-
-    ?assert(is_list(Opts)),
-    ?assert(length(Opts) > 0),
+    {ok, AppInfo0} = rebar_app_info:new(testapp, "1.0.0", "/tmp/test"),
+    Opts = r3lfe_config:get_lfe_opts(rebar_app_info:opts(AppInfo0, undefined)),
+    ?assertEqual([debug_info, return, report_errors, report_warnings], Opts),
 
     ok.
 
@@ -460,10 +590,11 @@ normalize_src_dirs_with_duplicates(Config) ->
     SrcDir = filename:join(TestDir, "src"),
     ok = filelib:ensure_dir(filename:join(SrcDir, "dummy")),
 
-    %% Normalize with duplicate entries
-    Normalized = r3lfe_config:normalize_src_dirs(TestDir, ["src", "src", "src"]),
-
-    %% Should deduplicate
-    ?assertEqual(1, length(Normalized)),
+    %% Stable order is preserved while duplicates are removed.
+    ExtraDir = filename:join(TestDir, "a-src"),
+    ok = filelib:ensure_dir(filename:join(ExtraDir, "dummy")),
+    Normalized = r3lfe_config:normalize_src_dirs(TestDir,
+        ["src", "a-src", "src", "a-src"]),
+    ?assertEqual([SrcDir, ExtraDir], Normalized),
 
     ok.

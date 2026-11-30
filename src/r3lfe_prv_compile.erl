@@ -233,7 +233,10 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
     %% mirrors epp/rebar3 behaviour for erlc self-includes.
     AppParentDir = filename:dirname(rebar_app_info:dir(AppInfo)),
 
-    AllIncludeDirs = lists:usort(IncludeDirs ++ DepIncludeDirs ++ [AppParentDir]),
+    AppDir = rebar_app_info:dir(AppInfo),
+    AllIncludeDirs = r3lfe_config:normalize_include_dirs(
+        AppDir, IncludeDirs ++ DepIncludeDirs ++ [AppParentDir]
+    ),
     IncludeOpts = [{i, Dir} || Dir <- AllIncludeDirs],
     FinalOpts = LfeOpts ++ IncludeOpts,
 

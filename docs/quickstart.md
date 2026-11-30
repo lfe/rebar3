@@ -191,10 +191,25 @@ rebar3 as prod lfe release tar
 {lfe_opts, [
     debug_info,      % Include debug info
     verbose,         % Verbose compilation
-    {i, "include"},  % Additional include dir
-    {outdir, "ebin"} % Output directory
+    {i, "include"}   % Additional include dir
 ]}.
 ```
+
+rebar3 evaluates configuration files, profiles, configuration scripts and
+overrides before the LFE compiler reads its options. The compiler uses those
+effective values for the current application, including dependencies with
+their own configuration. Its option precedence is built-in defaults, then
+`lfe_opts`, then `erl_opts`; profile and override precedence follows rebar3's
+normal rules.
+
+Repeated `{i, "path"}` options keep their configured order, and distinct
+`{d, NAME}` definitions are retained. A later definition with the same macro
+name replaces the earlier one. Relative include paths are resolved from the
+application directory. `lfe_include_dirs` entries are searched in their
+configured order after LFE's current source directory and default roots. The
+plugin uses rebar3's effective application `ebin` directory for compiled
+beams; set profile-specific output through the native rebar3 configuration
+rather than an `lfe_opts` `outdir` example.
 
 ### First Files
 
