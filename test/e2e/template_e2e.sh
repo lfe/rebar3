@@ -301,6 +301,30 @@ prepare_generated() {
         "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
     run_escript "$project" "$label-assert-pin" "$HELPER" assert-pin \
         "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
+    prepare_owned_app_include_dirs "$project"
+}
+
+prepare_owned_app_include_dirs() {
+    local project="$1" app_src app_root resolved
+    while IFS= read -r -d '' app_src; do
+        app_root="$(dirname "$(dirname "$app_src")")"
+        case "$app_root" in
+            "$RUN_ROOT"/*) ;;
+            *) echo "generated application root escapes owned scratch: $app_root" >&2; return 1 ;;
+        esac
+        if [ ! -d "$app_root/include" ]; then
+            [ ! -e "$app_root/include" ] && [ ! -L "$app_root/include" ] || {
+                echo "unexpected generated include target: $app_root/include" >&2; return 1;
+            }
+            mkdir "$app_root/include"
+        fi
+        [ ! -L "$app_root/include" ] || { echo "generated include directory is a symlink: $app_root/include" >&2; return 1; }
+        resolved="$(cd "$app_root/include" && pwd -P)"
+        case "$resolved" in
+            "$RUN_ROOT"/*) ;;
+            *) echo "generated include directory escapes owned scratch: $resolved" >&2; return 1 ;;
+        esac
+    done < <(find "$project" -type f -name '*.app.src' -print0)
 }
 
 prepare_outer() {
