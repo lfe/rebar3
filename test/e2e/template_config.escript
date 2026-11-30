@@ -12,12 +12,18 @@ main(["verify-runtime", ProofPath, ExpectedBootstrap, ExpectedProvider,
                    ExpectedRef, RunRoot, Checkout);
 main(["assert-app", AppPath, Ebin | Modules]) ->
     assert_app(AppPath, Ebin, Modules);
+main(["assert-pin", ConfigPath, GitUrl, Ref]) ->
+    assert_pin(ConfigPath, GitUrl, Ref);
+main(["assert-fixture", ConfigPath, GitUrl, Ref]) ->
+    assert_fixture(ConfigPath, GitUrl, Ref);
 main(_) ->
     io:format(standard_error,
               "usage: template_config.escript rewrite CONFIG FILE_URL FULL_SHA\n"
               "       template_config.escript file-url PATH\n"
               "       template_config.escript verify-runtime PROOF BOOTSTRAP_BEAM PROVIDER_BEAM FULL_SHA RUN_ROOT CHECKOUT\n"
-              "       template_config.escript assert-app APP EBin MODULE...~n", []),
+              "       template_config.escript assert-app APP EBin MODULE...\n"
+              "       template_config.escript assert-pin CONFIG FILE_URL FULL_SHA\n"
+              "       template_config.escript assert-fixture CONFIG FILE_URL FULL_SHA~n", []),
     halt(2).
 
 rewrite(ConfigPath, GitUrl, Ref) ->
@@ -106,3 +112,41 @@ assert_app(AppPath, Ebin, Modules) ->
           true = filelib:is_regular(filename:join(Ebin, ModuleName ++ ".beam")),
           io:format("app_module=~ts beam=present~n", [ModuleName])
       end, Modules).
+
+assert_pin(ConfigPath, GitUrl, Ref) ->
+    {ok, Terms} = file:consult(ConfigPath),
+    Expected = {rebar3_lfe, {git, GitUrl, {ref, Ref}}},
+    Entries = candidate_entries(Terms, []),
+    case Entries of
+        [] -> fail("no rebar3_lfe plugin entry in plugins/project_plugins");
+        _ ->
+            case lists:all(fun(Entry) -> Entry =:= Expected end, Entries) of
+                true -> io:format("pin_entries=~p exact=~p~n", [length(Entries), Expected]);
+                false -> fail(io_lib:format("candidate plugin entries differ from expected local URL/ref: ~p",
+                                            [Entries]))
+            end
+    end.
+
+candidate_entries([], Acc) -> lists:reverse(Acc);
+candidate_entries([{Key, Plugins} | Rest], Acc)
+  when (Key =:= plugins orelse Key =:= project_plugins), is_list(Plugins) ->
+    Found = [Plugin || Plugin <- Plugins,
+                       Plugin =:= rebar3_lfe orelse
+                       (is_tuple(Plugin) andalso tuple_size(Plugin) > 0 andalso
+                        element(1, Plugin) =:= rebar3_lfe)],
+    candidate_entries(Rest, lists:reverse(Found) ++ Acc);
+candidate_entries([_Term | Rest], Acc) -> candidate_entries(Rest, Acc).
+
+assert_fixture(ConfigPath, GitUrl, Ref) ->
+    {ok, Terms} = file:consult(ConfigPath),
+    Candidate = {rebar3_lfe, {git, GitUrl, {ref, Ref}}},
+    Expected = [
+        {plugins, [{unrelated_plugin, "~> 1.0"}]},
+        {project_plugins, [{first_plugin, "~> 2.0"}, Candidate,
+                           {last_plugin, "~> 3.0"}]},
+        {provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}
+    ],
+    case Terms =:= Expected of
+        true -> io:format("fixture_terms=exact~n", []);
+        false -> fail(io_lib:format("parsed rewrite fixture terms differ: ~p", [Terms]))
+    end.

@@ -121,6 +121,8 @@ cat > "$E2E_TMP/rebar.config" <<'REBAR'
 REBAR
 "$CI_PIN_ESCRIPT_WRAPPER" "$CI_PIN_CONFIG_HELPER" rewrite \
     "$E2E_TMP/rebar.config" "$CI_PIN_LOCAL_GIT_URL" "$CI_PIN_LOCAL_REF"
+"$CI_PIN_ESCRIPT_WRAPPER" "$CI_PIN_CONFIG_HELPER" assert-pin \
+    "$E2E_TMP/rebar.config" "$CI_PIN_LOCAL_GIT_URL" "$CI_PIN_LOCAL_REF"
 
 # Deliberately unformatted: defmodule on one line, defun bodies inline,
 # flat let, no blank lines between top-level forms.

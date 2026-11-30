@@ -177,6 +177,16 @@ assert_has() {
     echo "PASS $label"
 }
 
+assert_regex() {
+    local label="$1" file="$2" pattern="$3"
+    grep -Eq "$pattern" "$file" || {
+        echo "FAIL $label: expected output matching $pattern in $file" >&2
+        cat "$file" >&2
+        return 1
+    }
+    echo "PASS $label"
+}
+
 assert_file() {
     local label="$1" path="$2"
     [ -f "$path" ] || { echo "FAIL $label: missing $path" >&2; return 1; }
@@ -208,6 +218,10 @@ git -C "$RUN_ROOT/candidate-build" checkout --detach "$EXPECTED_REF" \
 BUILD_HEAD="$(git -C "$RUN_ROOT/candidate-build" rev-parse --verify HEAD^{commit})"
 [ "$BUILD_HEAD" = "$EXPECTED_REF" ] || { echo "detached build copy has wrong HEAD" >&2; exit 1; }
 PLUGIN_SOURCE="$RUN_ROOT/candidate-build"
+mkdir "$PLUGIN_SOURCE/include"
+[ -z "$(git -C "$PLUGIN_SOURCE" status --porcelain=v1 --untracked-files=all)" ] || {
+    echo "empty native include directory changed detached candidate source bytes" >&2; exit 1;
+}
 run_escript "$RUN_ROOT" local-git-url "$HELPER" file-url "$RUN_ROOT/candidate/rebar3 lfe.git"
 LOCAL_GIT_URL="$(grep '^file://' "$LOG" | tail -n 1)"
 [[ "$LOCAL_GIT_URL" = "file://$RUN_ROOT/candidate/rebar3%20lfe.git" ]] || {
@@ -229,22 +243,8 @@ cat > "$PARSER_FIXTURE/rebar.config" <<'CONFIG'
 CONFIG
 run_escript "$PARSER_FIXTURE" parsed-rewrite-fixture "$HELPER" rewrite \
     "$PARSER_FIXTURE/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
-assert_has "unrelated plugin list remains unchanged" "$PARSER_FIXTURE/rebar.config" \
-    '{plugins,[{unrelated_plugin,"~> 1.0"}]}'
-assert_has "candidate entry contains exact local URL" "$PARSER_FIXTURE/rebar.config" "$LOCAL_GIT_URL"
-assert_has "candidate entry contains exact full SHA" "$PARSER_FIXTURE/rebar.config" "$EXPECTED_REF"
-FIRST_PLUGIN_LINE="$(grep -nF '{first_plugin,"~> 2.0"}' "$PARSER_FIXTURE/rebar.config" | cut -d: -f1)"
-CANDIDATE_PLUGIN_LINE="$(grep -nF '{rebar3_lfe,' "$PARSER_FIXTURE/rebar.config" | cut -d: -f1)"
-LAST_PLUGIN_LINE="$(grep -nF '{last_plugin,"~> 3.0"}' "$PARSER_FIXTURE/rebar.config" | cut -d: -f1)"
-[ "$FIRST_PLUGIN_LINE" -lt "$CANDIDATE_PLUGIN_LINE" ] && \
-    [ "$CANDIDATE_PLUGIN_LINE" -lt "$LAST_PLUGIN_LINE" ] || {
-    echo "FAIL parsed rewrite changed candidate position among unrelated plugins" >&2
-    cat "$PARSER_FIXTURE/rebar.config" >&2
-    exit 1
-}
-echo "PASS candidate entry remains between unrelated plugins"
-assert_has "native provider hook survives parsed rewrite" "$PARSER_FIXTURE/rebar.config" \
-    '{provider_hooks,[{pre,[{compile,{lfe,compile}}]}]}'
+run_escript "$PARSER_FIXTURE" parsed-fixture-terms "$HELPER" assert-fixture \
+    "$PARSER_FIXTURE/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
 
 if [ -n "${CI_PIN_HEX_CACHE_SEED:-}" ]; then
     CACHE_SEED="$(cd "$CI_PIN_HEX_CACHE_SEED" && pwd -P)"
@@ -299,14 +299,16 @@ prepare_generated() {
     local project="$1" label="$2"
     run_escript "$project" "$label-rewrite-config" "$HELPER" rewrite \
         "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
-    assert_has "$label uses exact local candidate ref" "$project/rebar.config" "$EXPECTED_REF"
+    run_escript "$project" "$label-assert-pin" "$HELPER" assert-pin \
+        "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
 }
 
 prepare_outer() {
     local project="$1" label="$2"
     run_escript "$project" "$label-rewrite-config" "$HELPER" rewrite \
         "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
-    assert_has "$label uses exact local candidate ref" "$project/rebar.config" "$EXPECTED_REF"
+    run_escript "$project" "$label-assert-pin" "$HELPER" assert-pin \
+        "$project/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
 }
 
 assert_candidate_runtime() {
@@ -371,9 +373,27 @@ run_lib() {
 }
 
 run_negative_controls() {
-    local ref_log="$LOG_DIR/negative-ref.XXXXXXXX" child_log="$LOG_DIR/child91.XXXXXXXX" status=0
+    local pin_log="$LOG_DIR/negative-pin.XXXXXXXX" ref_log="$LOG_DIR/negative-ref.XXXXXXXX"
+    local child_log="$LOG_DIR/child91.XXXXXXXX" status=0 wrong_fixture="$RUN_ROOT/wrong-pin fixture"
+    pin_log="$(mktemp "$pin_log")"
     ref_log="$(mktemp "$ref_log")"
     child_log="$(mktemp "$child_log")"
+    mkdir -p "$wrong_fixture"
+    cp "$PARSER_FIXTURE/rebar.config" "$wrong_fixture/rebar.config"
+    run_escript "$wrong_fixture" wrong-pin-rewrite "$HELPER" rewrite \
+        "$wrong_fixture/rebar.config" "$LOCAL_GIT_URL" 0000000000000000000000000000000000000000
+    if run_escript "$wrong_fixture" wrong-pin-assert "$HELPER" assert-pin \
+        "$wrong_fixture/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF" > "$pin_log" 2>&1; then
+        echo "FAIL semantic mismatched-pin control unexpectedly succeeded" >&2
+        cat "$pin_log" >&2
+        return 1
+    fi
+    grep -q 'candidate plugin entries differ from expected local URL/ref' "$pin_log" || {
+        echo "FAIL semantic mismatched-pin control lacked expected rejection" >&2
+        cat "$pin_log" >&2
+        return 1
+    }
+    echo "PASS parsed mismatched-pin control rejected by the exact config predicate"
     if CI_PIN_EXPECTED_REF=0000000000000000000000000000000000000000 \
         bash "$SCRIPT_DIR/$(basename "$0")" lib > "$ref_log" 2>&1; then
         echo "FAIL mismatched-ref control unexpectedly succeeded" >&2
@@ -416,8 +436,9 @@ run_main() {
     prepare_generated "$project" main
     run_rebar "$project" main-run compile
     run_rebar "$project" main-execute lfe run -- 42
-    assert_has "main reports argument 42" "$LOG" "42"
-    assert_has "main invokes hello-world library function" "$LOG" "hello-world"
+    assert_regex "main template reports the owned script and exact string argv" "$LOG" \
+        "^Running script '([^']*/)?main\\.lfe' with args \\[\\\"42\\\"\\] \\.\\.\\.$"
+    assert_regex "main template emits generated hello-world result" "$LOG" '^hello-world$'
     assert_candidate_runtime "$project" main
 }
 
@@ -495,10 +516,10 @@ run_versions() {
     assert_candidate_runtime "$parent" versions-outer
     prepare_generated "$project" versions
     run_rebar "$project" versions-provider lfe versions
-    assert_has "versions includes LFE" "$LOG" "lfe"
-    assert_has "versions includes OTP" "$LOG" "erlang"
-    assert_has "versions includes rebar3" "$LOG" "rebar3"
-    assert_has "versions includes candidate plugin" "$LOG" "rebar3_lfe"
+    assert_regex "versions provider reports LFE row with version" "$LOG" '^  lfe +[0-9][^[:space:]]*$'
+    assert_regex "versions provider reports OTP row with version" "$LOG" '^  erlang +[0-9][^[:space:]]*$'
+    assert_regex "versions provider reports rebar3 row with version" "$LOG" '^  rebar3 +[0-9][^[:space:]]*$'
+    assert_regex "versions provider reports candidate plugin row with version" "$LOG" '^  rebar3_lfe +[0-9][^[:space:]]*$'
     assert_candidate_runtime "$project" versions
 }
 
