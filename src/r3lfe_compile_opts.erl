@@ -39,11 +39,10 @@ init() ->
 %% @doc Get hash of compiler options
 -spec get_opts_hash([term()]) -> binary().
 get_opts_hash(Opts) ->
-    %% Sort options for consistent hashing
-    SortedOpts = lists:sort(Opts),
-
-    %% Create hash
-    crypto:hash(md5, term_to_binary(SortedOpts)).
+    %% Compiler options are ordered: include paths and option pairs may have
+    %% different meaning when reversed. Keep the public binary/MD5 contract,
+    %% but hash the actual sequence supplied by the caller.
+    crypto:hash(md5, term_to_binary(Opts)).
 
 %% @doc Check if compiler options have changed for a file
 -spec opts_changed(file:filename(), [term()]) -> boolean().

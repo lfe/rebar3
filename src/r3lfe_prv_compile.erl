@@ -257,12 +257,15 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
         PreviousInputs = [{File, r3lfe_incremental:recorded_inputs(G, File, CacheRoot)}
                           || File <- SourceFiles],
         ok = r3lfe_compiler_mod:prepare_manual_dag(G, SourceFiles, AppInfo, ScanIncludeDirs),
+        FingerprintContext = r3lfe_compiler_mod:compiler_context(AppInfo),
         SnapshotInfo = [{File, Closure, source_stamp(G, File),
-                         proplists:get_value(File, PreviousInputs, [])}
+                         proplists:get_value(File, PreviousInputs, []),
+                         r3lfe_incremental:options_fingerprint(
+                             File, OutDir, FinalOpts, FingerprintContext)}
                         || {File, Closure} <- Closures],
-        Needed = [File || {File, Closure, Stamp, _PreviousInputs} <- SnapshotInfo,
+        Needed = [File || {File, Closure, Stamp, _PreviousInputs, Fingerprint} <- SnapshotInfo,
                            not r3lfe_incremental:fresh(
-                               G, File, CacheRoot, OutDir, Closure, Stamp)],
+                               G, File, CacheRoot, OutDir, Closure, Stamp, Fingerprint)],
         Selected = [Pair || Pair = {File, _} <- OrderedFiles, lists:member(File, Needed)],
         {FirstSelected, RestSelected} = lists:partition(
             fun(Pair) -> lists:member(Pair, First) end,
@@ -275,10 +278,13 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
 
         {_FinalProgress, Results} = lists:foldl(
             fun({File, _SrcDir}, {Prog, Acc}) ->
-                {_, Closure, Stamp, LastSuccessfulInputs} = lists:keyfind(File, 1, SnapshotInfo),
+                {_, Closure, Stamp, LastSuccessfulInputs, Fingerprint} =
+                    lists:keyfind(File, 1, SnapshotInfo),
                 TrackOpts = #{closure => Closure, cache_root => CacheRoot,
                               success_stamp => Stamp,
-                              last_successful_inputs => LastSuccessfulInputs},
+                              last_successful_inputs => LastSuccessfulInputs,
+                              fingerprint_context => FingerprintContext,
+                              expected_fingerprint => Fingerprint},
                 Result0 = r3lfe_compile_worker:compile_file_tracked(
                     File, OutDir, FinalOpts, TrackOpts),
                 Result = case Result0 of

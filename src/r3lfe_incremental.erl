@@ -1,9 +1,10 @@
 -module(r3lfe_incremental).
 
 -export([artifact_ext/0, marker_path/2, recorded_inputs/3,
-         track_success/7, track_conservative/7, fresh/6]).
+         track_success/8, track_conservative/8, fresh/7,
+         options_fingerprint/4, compiler_opts_fingerprint/2]).
 
--define(VERSION, 1).
+-define(VERSION, 2).
 -define(MARKER_EXT, ".r3lfe-complete").
 
 -type snapshot() :: [{file:filename(), term()}].
@@ -30,22 +31,23 @@ recorded_inputs(G, Source, CacheRoot) ->
 %% Called only after LFE reports success. The marker has no payload; the native
 %% DAG artifact metadata below is the sole durable owner of completion state.
 -spec track_success(file:filename(), file:filename(), file:filename(),
-                    snapshot(), [file:filename()], term(), snapshot()) ->
+                    snapshot(), [file:filename()], term(), snapshot(), binary()) ->
     {ok, [artifact()]} | {error, term()}.
-track_success(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp, PreviousInputs) ->
+track_success(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
+              PreviousInputs, Fingerprint) ->
     track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
-          PreviousInputs, complete).
+          PreviousInputs, Fingerprint, complete).
 
 -spec track_conservative(file:filename(), file:filename(), file:filename(),
-                         snapshot(), [file:filename()], term(), snapshot()) ->
+                         snapshot(), [file:filename()], term(), snapshot(), binary()) ->
     {ok, [artifact()]} | {error, term()}.
 track_conservative(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
-                   PreviousInputs) ->
+                   PreviousInputs, Fingerprint) ->
     track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
-          PreviousInputs, conservative).
+          PreviousInputs, Fingerprint, conservative).
 
 track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
-      PreviousInputs, Status) ->
+      PreviousInputs, Fingerprint, Status) ->
     case normalize_outputs(EbinDir, Outputs0) of
         {error, _}=Error -> Error;
         {ok, Outputs} ->
@@ -56,7 +58,8 @@ track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
             end,
             Meta = #{kind => marker, version => ?VERSION, status => Status,
                      inputs => Snapshot, last_successful_inputs => LastSuccessfulInputs,
-                     outputs => Outputs, stamp => SuccessStamp},
+                     outputs => Outputs, stamp => SuccessStamp,
+                     fingerprint => Fingerprint},
             case filelib:ensure_dir(Marker) of
                 ok ->
                     case file:write_file(Marker, <<>>) of
@@ -68,9 +71,9 @@ track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
     end.
 
 -spec fresh(digraph:graph(), file:filename(), file:filename(), file:filename(),
-            map(), term()) -> boolean().
+            map(), term(), binary()) -> boolean().
 fresh(G, Source, CacheRoot, EbinDir,
-      #{status := complete, snapshot := Snapshot}, CurrentStamp) ->
+      #{status := complete, snapshot := Snapshot}, CurrentStamp, Fingerprint) ->
     Marker = marker_path(CacheRoot, Source),
     case filelib:is_regular(Marker) of
         false -> false;
@@ -78,12 +81,24 @@ fresh(G, Source, CacheRoot, EbinDir,
             case graph_record(G, Source, Marker) of
                 {ok, #{kind := marker, version := ?VERSION, status := complete,
                        inputs := Snapshot,
-                       outputs := Outputs, stamp := CurrentStamp}} ->
+                       outputs := Outputs, stamp := CurrentStamp,
+                       fingerprint := Fingerprint}} ->
                     outputs_exist(EbinDir, Outputs);
                 _ -> false
             end
     end;
-fresh(_G, _Source, _CacheRoot, _EbinDir, _Closure, _CurrentStamp) -> false.
+fresh(_G, _Source, _CacheRoot, _EbinDir, _Closure, _CurrentStamp, _Fingerprint) -> false.
+
+%% Hash the exact compiler option list that the LFE worker will pass to
+%% lfe_comp, together with the stable owning application context.
+-spec options_fingerprint(file:filename(), file:filename(), [term()], map()) -> binary().
+options_fingerprint(Source, EbinDir, FinalOpts, Context) ->
+    CompilerOpts = r3lfe_compile_worker:build_compiler_opts(Source, EbinDir, FinalOpts),
+    compiler_opts_fingerprint(CompilerOpts, Context).
+
+-spec compiler_opts_fingerprint([term()], map()) -> binary().
+compiler_opts_fingerprint(CompilerOpts, Context) ->
+    crypto:hash(sha256, term_to_binary({CompilerOpts, Context}, [deterministic])).
 
 artifact_entries(Source, Outputs, Marker, MarkerMeta) ->
     [{Source, Target, #{kind => beam}} || Target <- Outputs] ++

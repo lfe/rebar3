@@ -37,7 +37,9 @@
     completion_record_tracks_transitive_inputs_and_outputs/1,
     unicode_source_marker_path/1,
     escaping_output_rejected_without_touching_foreign_file/1,
-    needs_compilation_unknown_native_stamp/1
+    needs_compilation_unknown_native_stamp/1,
+    options_fingerprint_order_sensitive/1,
+    version_one_record_not_fresh/1
 ]).
 
 %%====================================================================
@@ -68,7 +70,9 @@ all() ->
         completion_record_tracks_transitive_inputs_and_outputs,
         unicode_source_marker_path,
         escaping_output_rejected_without_touching_foreign_file,
-        needs_compilation_unknown_native_stamp
+        needs_compilation_unknown_native_stamp,
+        options_fingerprint_order_sensitive,
+        version_one_record_not_fresh
     ].
 
 init_per_suite(Config) ->
@@ -574,33 +578,92 @@ completion_record_tracks_transitive_inputs_and_outputs(Config) ->
     ok = file:write_file_info(Leaf, #file_info{mtime = Future}),
     Snapshot = [{Source, filelib:last_modified(Source)}, {Leaf, filelib:last_modified(Leaf)}],
     Closure = #{status => complete, files => [Source, Leaf], snapshot => Snapshot},
+    Fingerprint = crypto:hash(sha256, <<"debug_info">>),
     G = digraph:new([acyclic]),
     digraph:add_vertex(G, Source, Future),
     {ok, Tracked} = r3lfe_incremental:track_success(
-        Source, Root, OutDir, Snapshot, [Beam], Future, []),
+        Source, Root, OutDir, Snapshot, [Beam], Future, [], Fingerprint),
     [rebar_compiler_dag:store_artifact(G, S, T, M) || {S, T, M} <- Tracked],
     Marker = r3lfe_incremental:marker_path(Root, Source),
     {ok, <<>>} = file:read_file(Marker),
     %% The output predates the controlled input stamp, yet that exact successful
     %% graph stamp plus stable inputs is fresh; outputs are checked for existence.
-    ?assert(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future)),
+    ?assert(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future, Fingerprint)),
     ?assertNot(r3lfe_incremental:fresh(
-        G, Source, Root, OutDir, Closure, {{2035, 1, 2}, {0, 0, 0}})),
+        G, Source, Root, OutDir, Closure, Future,
+        crypto:hash(sha256, <<"different options">>))),
+    ?assertNot(r3lfe_incremental:fresh(
+        G, Source, Root, OutDir, Closure, {{2035, 1, 2}, {0, 0, 0}}, Fingerprint)),
     Later = {{2036, 1, 1}, {0, 0, 0}},
     ok = file:write_file_info(Leaf, #file_info{mtime = Later}),
     Changed = Closure#{snapshot := [{Source, filelib:last_modified(Source)},
                                     {Leaf, filelib:last_modified(Leaf)}]},
-    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Changed, Future)),
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Changed, Future, Fingerprint)),
     ok = file:delete(Beam),
-    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future)),
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future, Fingerprint)),
     test_utils:write_file(Beam, <<"beam">>),
     {ok, ConservativeTracked} = r3lfe_incremental:track_conservative(
-        Source, Root, OutDir, Snapshot, [Beam], Future, Snapshot),
+        Source, Root, OutDir, Snapshot, [Beam], Future, Snapshot, Fingerprint),
     [rebar_compiler_dag:store_artifact(G, S, T, M) ||
         {S, T, M} <- ConservativeTracked],
     ?assertEqual(Snapshot, r3lfe_incremental:recorded_inputs(G, Source, Root)),
-    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future)),
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future, Fingerprint)),
     digraph:delete(G),
+    ok.
+
+options_fingerprint_order_sensitive(Config) ->
+    Root = ?config(test_dir, Config),
+    Source = filename:join(Root, "options.lfe"),
+    OutDir = filename:join(Root, "ebin"),
+    Context = #{app => options_probe, app_dir => Root, profiles => [default],
+                output_dir => OutDir, source_roots => [filename:join(Root, "src")]},
+    IncludeOrderA = r3lfe_incremental:options_fingerprint(
+        Source, OutDir, [{i, "first"}, {i, "second"}], Context),
+    IncludeOrderB = r3lfe_incremental:options_fingerprint(
+        Source, OutDir, [{i, "second"}, {i, "first"}], Context),
+    TransformOrderA = r3lfe_incremental:options_fingerprint(
+        Source, OutDir, [{parse_transform, first}, {parse_transform, second}], Context),
+    TransformOrderB = r3lfe_incremental:options_fingerprint(
+        Source, OutDir, [{parse_transform, second}, {parse_transform, first}], Context),
+    ?assertNotEqual(IncludeOrderA, IncludeOrderB),
+    ?assertNotEqual(TransformOrderA, TransformOrderB),
+    ?assertNotEqual(IncludeOrderA,
+        r3lfe_incremental:options_fingerprint(
+            Source, OutDir, [{i, "first"}, {i, "second"}], Context#{profiles := [test]})),
+    ok.
+
+version_one_record_not_fresh(Config) ->
+    Root = ?config(test_dir, Config),
+    Source = filename:join(Root, "version-one.lfe"),
+    OutDir = filename:join(Root, "ebin"),
+    test_utils:write_file(Source, "(defmodule version_one)\n(defun value () 1)\n"),
+    ok = filelib:ensure_dir(filename:join(OutDir, "dummy")),
+    SuccessStamp = filelib:last_modified(Source),
+    Snapshot = [{Source, SuccessStamp}],
+    Closure = #{status => complete, files => [Source], snapshot => Snapshot},
+    Context = #{app => version_one, app_dir => Root, profiles => [default],
+                output_dir => OutDir, source_roots => [filename:join(Root, "src")]},
+    Fingerprint = r3lfe_incremental:options_fingerprint(Source, OutDir, [], Context),
+    TrackOpts = #{closure => Closure, cache_root => Root, success_stamp => SuccessStamp,
+                  last_successful_inputs => [], fingerprint_context => Context,
+                  expected_fingerprint => Fingerprint},
+    {tracked, Artifacts, []} = r3lfe_compile_worker:compile_file_tracked(
+        Source, OutDir, [], TrackOpts),
+    DagLabel = "version-one-migration",
+    G1 = rebar_compiler_dag:init(Root, r3lfe_compiler_mod, DagLabel, []),
+    [rebar_compiler_dag:store_artifact(G1, S, T, Meta) || {S, T, Meta} <- Artifacts],
+    Marker = r3lfe_incremental:marker_path(Root, Source),
+    {Source, Marker, CurrentMeta} = lists:keyfind(Marker, 2, Artifacts),
+    V1Meta = maps:remove(fingerprint, CurrentMeta#{version := 1}),
+    ok = rebar_compiler_dag:store_artifact(G1, Source, Marker, V1Meta),
+    ok = rebar_compiler_dag:maybe_store(G1, Root, r3lfe_compiler_mod, DagLabel, []),
+    ok = rebar_compiler_dag:terminate(G1),
+
+    G2 = rebar_compiler_dag:init(Root, r3lfe_compiler_mod, DagLabel, []),
+    ?assertEqual([], r3lfe_incremental:recorded_inputs(G2, Source, Root)),
+    ?assertNot(r3lfe_incremental:fresh(
+        G2, Source, Root, OutDir, Closure, SuccessStamp, Fingerprint)),
+    ok = rebar_compiler_dag:terminate(G2),
     ok.
 
 unicode_source_marker_path(Config) ->
@@ -610,7 +673,8 @@ unicode_source_marker_path(Config) ->
     test_utils:write_file(Source, "(defmodule cafe)\n"),
     Snapshot = [{Source, filelib:last_modified(Source)}],
     {ok, Tracked} = r3lfe_incremental:track_success(
-        Source, Root, OutDir, Snapshot, [], {2026, 1, 1}, []),
+        Source, Root, OutDir, Snapshot, [], {2026, 1, 1}, [],
+        crypto:hash(sha256, <<"empty">>)),
     Marker = r3lfe_incremental:marker_path(Root, Source),
     ?assert(filelib:is_regular(Marker)),
     {ok, <<>>} = file:read_file(Marker),
@@ -629,7 +693,8 @@ escaping_output_rejected_without_touching_foreign_file(Config) ->
     Snapshot = [{Source, filelib:last_modified(Source)}],
     ?assertMatch({error, {artifact_outside_ebin, _}},
         r3lfe_incremental:track_success(
-            Source, Root, OutDir, Snapshot, [Escaping], {2026, 1, 1}, [])),
+            Source, Root, OutDir, Snapshot, [Escaping], {2026, 1, 1}, [],
+            crypto:hash(sha256, <<"escaping">>))),
     ?assertEqual({ok, <<"untouched">>}, file:read_file(Foreign)),
     ?assertNot(filelib:is_file(r3lfe_incremental:marker_path(Root, Source))),
     ok.

@@ -56,6 +56,18 @@ compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
     %% Build complete compiler options
     CompilerOpts = build_compiler_opts(Source, OutDir, Opts),
 
+    %% A selector hands the worker the exact immutable options/context that it
+    %% measured. Check that the options actually built here still describe the
+    %% same fingerprint before invoking LFE.
+    case checked_fingerprint(Source, CompilerOpts, ExtraOpts) of
+        {error, Reason} -> tracking_error(Source, Reason);
+        {ok, CompilerFingerprint} ->
+            compile_with_fingerprint(Source, OutDir, CompilerOpts,
+                                     ExtraOpts#{successful_fingerprint => CompilerFingerprint})
+    end.
+
+compile_with_fingerprint(Source, OutDir, CompilerOpts, ExtraOpts) ->
+
     %% Report what we're doing
     Verbose = maps:get(verbose, ExtraOpts, false),
     report_compilation(Source, Verbose),
@@ -117,16 +129,31 @@ successful_compile(Source, OutDir, Modules, Warnings, ExtraOpts) ->
 tracking_result(Source, EbinDir, Outputs,
                 #{closure := #{status := complete, snapshot := Snapshot},
                   last_successful_inputs := PreviousInputs,
-                  cache_root := CacheRoot, success_stamp := Stamp}) ->
+                  cache_root := CacheRoot, success_stamp := Stamp,
+                  successful_fingerprint := Fingerprint}) when is_binary(Fingerprint) ->
     r3lfe_incremental:track_success(
-        Source, CacheRoot, EbinDir, Snapshot, Outputs, Stamp, PreviousInputs);
+        Source, CacheRoot, EbinDir, Snapshot, Outputs, Stamp, PreviousInputs, Fingerprint);
 tracking_result(Source, EbinDir, Outputs,
                 #{closure := #{status := conservative, snapshot := Snapshot},
                   last_successful_inputs := PreviousInputs,
-                  cache_root := CacheRoot, success_stamp := Stamp}) ->
+                  cache_root := CacheRoot, success_stamp := Stamp,
+                  successful_fingerprint := Fingerprint}) when is_binary(Fingerprint) ->
     r3lfe_incremental:track_conservative(
-        Source, CacheRoot, EbinDir, Snapshot, Outputs, Stamp, PreviousInputs);
+        Source, CacheRoot, EbinDir, Snapshot, Outputs, Stamp, PreviousInputs, Fingerprint);
 tracking_result(_Source, _EbinDir, _Outputs, _ExtraOpts) -> none.
+
+checked_fingerprint(Source, CompilerOpts, ExtraOpts) ->
+    case {maps:find(fingerprint_context, ExtraOpts),
+          maps:find(expected_fingerprint, ExtraOpts)} of
+        {error, error} -> {ok, undefined};
+        {{ok, Context}, {ok, Expected}} ->
+            Actual = r3lfe_incremental:compiler_opts_fingerprint(CompilerOpts, Context),
+            case Actual =:= Expected of
+                true -> {ok, Actual};
+                false -> {error, {compiler_options_changed_after_selection, Source}}
+            end;
+        _ -> {error, {incomplete_fingerprint_context, Source}}
+    end.
 
 tracking_error(Source, Reason) ->
     {error, [{Source, [{0, ?MODULE, {tracking_failed, Reason}}]}], []}.
@@ -244,7 +271,7 @@ format_warning_item(Other) ->
     [{"unknown", [{0, ?MODULE, {unknown_warning, Other}}]}].
 
 %% @doc Format a single error for display (callback for rebar3)
--spec format_error(term()) -> iolist().
+-spec format_error(term()) -> unicode:chardata().
 format_error({unknown_error, Term}) ->
     io_lib:format("Unknown compilation error: ~p", [Term]);
 format_error({unknown_warning, Term}) ->

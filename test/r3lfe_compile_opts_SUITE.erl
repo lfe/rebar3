@@ -18,7 +18,7 @@
     init_idempotent/1,
     get_opts_hash_deterministic/1,
     get_opts_hash_different_for_different_opts/1,
-    get_opts_hash_order_independent/1,
+    get_opts_hash_order_sensitive/1,
     opts_changed_no_cache_returns_true/1,
     opts_changed_cache_uninitialized/1,
     opts_changed_same_opts_returns_false/1,
@@ -41,7 +41,7 @@ all() ->
         init_idempotent,
         get_opts_hash_deterministic,
         get_opts_hash_different_for_different_opts,
-        get_opts_hash_order_independent,
+        get_opts_hash_order_sensitive,
         opts_changed_no_cache_returns_true,
         opts_changed_cache_uninitialized,
         opts_changed_same_opts_returns_false,
@@ -136,16 +136,21 @@ get_opts_hash_different_for_different_opts(_Config) ->
     ?assertNotEqual(Hash1, Hash2),
     ok.
 
-get_opts_hash_order_independent(_Config) ->
-    Opts1 = [verbose, debug_info, {outdir, "/tmp"}],
-    Opts2 = [debug_info, verbose, {outdir, "/tmp"}],
-
-    %% Different order, but sorts to same
-    Hash1 = r3lfe_compile_opts:get_opts_hash(Opts1),
-    Hash2 = r3lfe_compile_opts:get_opts_hash(Opts2),
-
-    %% Should produce same hash (implementation sorts)
-    ?assertEqual(Hash1, Hash2),
+get_opts_hash_order_sensitive(_Config) ->
+    OptionPairs = [
+        {[{i, "first"}, {i, "second"}], [{i, "second"}, {i, "first"}]},
+        {[{parse_transform, first}, {parse_transform, second}],
+         [{parse_transform, second}, {parse_transform, first}]},
+        {[{unknown_option, first}, {unknown_option, second}],
+         [{unknown_option, second}, {unknown_option, first}]}
+    ],
+    lists:foreach(
+        fun({Opts1, Opts2}) ->
+            ?assertNotEqual(r3lfe_compile_opts:get_opts_hash(Opts1),
+                            r3lfe_compile_opts:get_opts_hash(Opts2))
+        end,
+        OptionPairs
+    ),
     ok.
 
 opts_changed_no_cache_returns_true(_Config) ->

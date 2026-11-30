@@ -20,6 +20,7 @@
     check_dependencies_newer/3,
     prepare_manual_dag/3,
     prepare_manual_dag/4,
+    compiler_context/1,
     closure_for_app/2,
     closure_for_app/3
 ]).
@@ -132,14 +133,23 @@ needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
                       || Source <- FoundFiles],
     ok = prepare_manual_dag(G, FoundFiles, AppInfo),
     EbinDir = r3lfe_config:get_out_dir(AppInfo),
-    SnapshotInfo = [{Source, Closure, source_stamp(G, Source)} ||
+    AppContext = compiler_context(AppInfo),
+    SnapshotInfo = [{Source, Closure, source_stamp(G, Source),
+                     native_final_opts(AppInfo, Source, EbinDir), AppContext,
+                     r3lfe_incremental:options_fingerprint(
+                         Source, EbinDir,
+                         native_final_opts(AppInfo, Source, EbinDir), AppContext)} ||
                     {Source, Closure} <- Closures],
-    NeededFiles = [Source || {Source, Closure, Stamp} <- SnapshotInfo,
+    NeededFiles = [Source || {Source, Closure, Stamp, _FinalOpts, _Context, Fingerprint}
+                                  <- SnapshotInfo,
                              not r3lfe_incremental:fresh(
-                                 G, Source, CacheRoot, EbinDir, Closure, Stamp)],
+                                 G, Source, CacheRoot, EbinDir, Closure, Stamp,
+                                 Fingerprint)],
     SnapshotOpts = [{r3lfe_snapshot, Source, Closure, Stamp,
-                     proplists:get_value(Source, PreviousInputs, [])} ||
-                    {Source, Closure, Stamp} <- SnapshotInfo],
+                     proplists:get_value(Source, PreviousInputs, []), FinalOpts,
+                     AppContext, Fingerprint} ||
+                    {Source, Closure, Stamp, FinalOpts, AppContext, Fingerprint}
+                        <- SnapshotInfo],
 
     ?DEBUG("Files needing compilation: ~p", [length(NeededFiles)]),
 
@@ -196,47 +206,8 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
             end
     end,
 
-    %% Get merged LFE compiler options
-    %% These include defaults, erl_opts, and lfe_opts
-    BaseLfeOpts = case AppInfo of
-        undefined ->
-            %% Fallback: try to get from Opts, or use defaults
-            case lists:keyfind(lfe_opts, 1, Opts) of
-                {lfe_opts, LfeOpts} -> LfeOpts;
-                false -> ?DEFAULT_LFE_OPTS
-            end;
-        _ ->
-            %% Get properly merged options from config
-            r3lfe_config:get_lfe_opts(AppInfo)
-    end,
-
-    %% Get include directories from AppInfo. NOTE: rebar_compiler does not
-    %% pass the context map from context/1 into compile/4, so looking for
-    %% include_dirs in Opts always failed and the LFE compiler ran with an
-    %% empty include path -- self (include-lib "app/include/f.hrl") then
-    %% depended entirely on the code:lib_dir/1 fallback, which only works
-    %% once the app has been staged in _build. Resolve include dirs from
-    %% AppInfo directly, and add the app dir's PARENT so self-references
-    %% resolve via path search regardless of _build staging (mirrors
-    %% epp/rebar3 behaviour for erlc).
-    IncludeDirs = case AppInfo of
-        undefined ->
-            %% AppInfo unavailable (context/1 pdict does not reach this
-            %% process). Derive the app dir from the source path:
-            %% <appdir>/src/foo.lfe -> <appdir>.
-            AppDir0 = filename:dirname(filename:dirname(filename:absname(Source))),
-            [filename:join(AppDir0, "include"), AppDir0,
-             filename:dirname(AppDir0)];
-        _ ->
-            AppDir = rebar_app_info:dir(AppInfo),
-            r3lfe_config:normalize_include_dirs(
-                AppDir,
-                r3lfe_config:get_include_dirs(AppInfo) ++
-                    [filename:dirname(AppDir)]
-            )
-    end,
-    IncludeOpts = [{i, Dir} || Dir <- IncludeDirs],
-    FinalOpts = BaseLfeOpts ++ IncludeOpts,
+    {FinalOpts, FingerprintContext, ExpectedFingerprint} =
+        compile_options_for_source(Source, OutDir, AppInfo, Opts),
 
     ?DEBUG("Compiling ~ts with options: ~p", [Source, FinalOpts]),
 
@@ -248,10 +219,12 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
     end,
     TrackOpts = #{closure => Closure, cache_root => CacheRoot,
                   success_stamp => SuccessStamp,
-                  last_successful_inputs => previous_inputs(Source, AppInfo, Opts)},
+                  last_successful_inputs => previous_inputs(Source, AppInfo, Opts),
+                  fingerprint_context => FingerprintContext,
+                  expected_fingerprint => ExpectedFingerprint},
     case r3lfe_compile_worker:compile_file_tracked(Source, OutDir, FinalOpts, TrackOpts) of
         {tracked, Tracked, Warnings} ->
-            r3lfe_compile_opts:save_opts_hash(Source, BaseLfeOpts),
+            r3lfe_compile_opts:save_opts_hash(Source, FinalOpts),
             {ok, Tracked, format_diagnostics(Warnings)};
         {ok, _Outputs, _Warnings} ->
             {error, [{Source, [{0, ?MODULE, missing_tracking_metadata}]}], []};
@@ -264,7 +237,7 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
 
 closure_for(Source, undefined, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs} -> {Closure, Stamp};
+        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs, _, _, _} -> {Closure, Stamp};
         false ->
             AppDir = filename:dirname(filename:dirname(filename:absname(Source))),
             Closure = r3lfe_dependency_scanner:scan_closure(Source, AppDir,
@@ -273,7 +246,7 @@ closure_for(Source, undefined, Opts) ->
     end;
 closure_for(Source, AppInfo, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs} -> {Closure, Stamp};
+        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs, _, _, _} -> {Closure, Stamp};
         false ->
             Closure = closure_for_app(Source, AppInfo),
             {Closure, snapshot_stamp(maps:get(snapshot, Closure))}
@@ -281,9 +254,51 @@ closure_for(Source, AppInfo, Opts) ->
 
 previous_inputs(Source, _AppInfo, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, _Closure, _Stamp, Inputs} -> Inputs;
+        {r3lfe_snapshot, Source, _Closure, _Stamp, Inputs, _, _, _} -> Inputs;
         false -> []
     end.
+
+compile_options_for_source(Source, OutDir, AppInfo, Opts) ->
+    case lists:keyfind(Source, 2, Opts) of
+        {r3lfe_snapshot, Source, _Closure, _Stamp, _PreviousInputs,
+         FinalOpts, Context, Fingerprint} ->
+            {FinalOpts, Context, Fingerprint};
+        false ->
+            FinalOpts = case AppInfo of
+                undefined ->
+                    Base = case lists:keyfind(lfe_opts, 1, Opts) of
+                        {lfe_opts, LfeOpts} -> LfeOpts;
+                        false -> ?DEFAULT_LFE_OPTS
+                    end,
+                    AppDir = filename:dirname(filename:dirname(filename:absname(Source))),
+                    IncludeDirs = [filename:join(AppDir, "include"), AppDir,
+                                   filename:dirname(AppDir)],
+                    Base ++ [{i, Dir} || Dir <- IncludeDirs];
+                _ -> native_final_opts(AppInfo, Source, OutDir)
+            end,
+            Context = case AppInfo of
+                undefined -> #{};
+                _ -> compiler_context(AppInfo)
+            end,
+            Fingerprint = r3lfe_incremental:options_fingerprint(
+                Source, OutDir, FinalOpts, Context),
+            {FinalOpts, Context, Fingerprint}
+    end.
+
+native_final_opts(AppInfo, _Source, _OutDir) ->
+    AppDir = rebar_app_info:dir(AppInfo),
+    IncludeDirs = r3lfe_config:normalize_include_dirs(
+        AppDir,
+        r3lfe_config:get_include_dirs(AppInfo) ++ [filename:dirname(AppDir)]
+    ),
+    r3lfe_config:get_lfe_opts(AppInfo) ++ [{i, Dir} || Dir <- IncludeDirs].
+
+compiler_context(AppInfo) ->
+    #{app => rebar_app_info:name(AppInfo),
+      app_dir => rebar_app_info:dir(AppInfo),
+      profiles => rebar_app_info:profiles(AppInfo),
+      output_dir => r3lfe_config:get_out_dir(AppInfo),
+      source_roots => r3lfe_config:get_src_dirs(AppInfo)}.
 
 -spec closure_for_app(file:filename(), rebar_app_info:t()) -> map().
 closure_for_app(Source, AppInfo) ->
