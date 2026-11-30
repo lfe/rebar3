@@ -71,7 +71,7 @@ compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
 
         {error, Errors, Warnings} ->
             %% Compilation failed
-            ?ERROR("Failed to compile ~s", [Source]),
+            ?ERROR("Failed to compile ~ts", [Source]),
             ?ERROR("Errors: ~p", [Errors]),
             FormattedErrors = format_errors(Errors),
             FormattedWarnings = format_warnings(Warnings),
@@ -79,7 +79,7 @@ compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
 
         {error, [], FileErrors, []} when is_list(FileErrors) ->
             %% LFE error format: {error, [], [{File, Errors}], []}
-            ?ERROR("Failed to compile ~s", [Source]),
+            ?ERROR("Failed to compile ~ts", [Source]),
             ?ERROR("File Errors: ~p", [FileErrors]),
             FormattedErrors = format_errors(FileErrors),
             {error, FormattedErrors, []};
@@ -87,7 +87,7 @@ compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
         {error, NestedErrors, [], []} when is_list(NestedErrors) ->
             %% LFE nested error format: {error, [{error, FileErrors, []}], [], []}
             %% This happens with certain compiler warnings treated as errors
-            ?ERROR("Failed to compile ~s", [Source]),
+            ?ERROR("Failed to compile ~ts", [Source]),
             ?ERROR("Nested Errors: ~p", [NestedErrors]),
             %% Extract file errors from nested format
             FileErrors = lists:flatmap(
@@ -250,7 +250,7 @@ format_error({unknown_error, Term}) ->
 format_error({unknown_warning, Term}) ->
     io_lib:format("Unknown compilation warning: ~p", [Term]);
 format_error({compilation_failed, File}) ->
-    io_lib:format("Compilation failed: ~s", [File]);
+    io_lib:format("Compilation failed: ~ts", [File]);
 format_error(Reason) ->
     io_lib:format("~p", [Reason]).
 
@@ -262,7 +262,7 @@ format_error(Reason) ->
 -spec report_compilation(file:filename(), boolean()) -> ok.
 report_compilation(Source, _Verbose) ->
     RelPath = relative_path(Source),
-    ?INFO("Compiling ~s", [RelPath]),
+    ?INFO("Compiling ~ts", [RelPath]),
     ok.
 
 %% @doc Make path relative to current directory for cleaner output

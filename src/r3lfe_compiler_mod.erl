@@ -57,10 +57,10 @@ context(AppInfo) ->
     %% is not visible there. (Note rebar_app_info:name/1 is a binary.)
     persistent_term:put({r3lfe_app_info, AppName}, AppInfo),
 
-    ?DEBUG("Compiler context for ~s:", [AppName]),
+    ?DEBUG("Compiler context for ~ts:", [AppName]),
     ?DEBUG("  Source dirs: ~p", [SrcDirs]),
     ?DEBUG("  Include dirs: ~p", [IncludeDirs]),
-    ?DEBUG("  Output dir: ~s", [OutDir]),
+    ?DEBUG("  Output dir: ~ts", [OutDir]),
     ?DEBUG("  LFE options: ~p", [LfeOpts]),
 
     #{
@@ -79,8 +79,8 @@ context(AppInfo) ->
 -spec dependencies(file:filename(), file:filename(), [file:filename()]) ->
     [file:filename()].
 dependencies(Source, SourceDir, IncludeDirs) ->
-    ?DEBUG("Scanning dependencies for: ~s", [Source]),
-    ?DEBUG("  Source dir: ~s", [SourceDir]),
+    ?DEBUG("Scanning dependencies for: ~ts", [Source]),
+    ?DEBUG("  Source dir: ~ts", [SourceDir]),
     ?DEBUG("  Include dirs: ~p", [IncludeDirs]),
 
     %% AppDir is the parent of the source directory
@@ -95,7 +95,7 @@ dependencies(Source, SourceDir, IncludeDirs) ->
         conservative -> []
     end,
 
-    ?DEBUG("Found ~p dependencies for ~s", [length(Deps), Source]),
+    ?DEBUG("Found ~p dependencies for ~ts", [length(Deps), Source]),
 
     Deps.
 
@@ -238,7 +238,7 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
     IncludeOpts = [{i, Dir} || Dir <- IncludeDirs],
     FinalOpts = BaseLfeOpts ++ IncludeOpts,
 
-    ?DEBUG("Compiling ~s with options: ~p", [Source, FinalOpts]),
+    ?DEBUG("Compiling ~ts with options: ~p", [Source, FinalOpts]),
 
     %% Compile the file
     {Closure, SuccessStamp} = closure_for(Source, AppInfo, Opts),
@@ -358,9 +358,9 @@ clean(Files, AppInfo) ->
             BeamFile = filename:join(OutDir, BaseName ++ ?BEAM_EXTENSION),
 
             case file:delete(BeamFile) of
-                ok -> ?DEBUG("Deleted: ~s", [BeamFile]), ok;
+                ok -> ?DEBUG("Deleted: ~ts", [BeamFile]), ok;
                 {error, enoent} -> ok;
-                {error, Reason} -> ?WARN("Failed to delete ~s: ~p", [BeamFile, Reason])
+                {error, Reason} -> ?WARN("Failed to delete ~ts: ~p", [BeamFile, Reason])
             end
         end,
         Files
@@ -402,7 +402,7 @@ format_diagnostic_item(File, Line, Module, Description) ->
     end,
 
     %% Format as: "file.lfe:123: error message"
-    lists:flatten(io_lib:format("~s:~p: ~s", [File, Line, Message])).
+    lists:flatten(io_lib:format("~ts:~p: ~ts", [File, Line, Message])).
 
 %% @doc Check if a source file needs compilation based on DAG
 -spec needs_compilation(
@@ -417,7 +417,7 @@ needs_compilation(G, Source, OutMappings) ->
     case filelib:last_modified(Target) of
         0 ->
             %% Target doesn't exist, must compile
-            ?DEBUG("~s needs compilation: target does not exist", [Source]),
+            ?DEBUG("~ts needs compilation: target does not exist", [Source]),
             true;
         TargetTime -> check_dependencies_newer(G, Source, TargetTime)
     end.
@@ -508,10 +508,10 @@ ensure_lfe_compiler(OutDir) ->
                     true = code:add_patha(filename:absname(Dir)),
                     case code:ensure_loaded(lfe_comp) of
                         {module, _} ->
-                            ?DEBUG("Loaded lfe_comp from ~s", [Dir]),
+                            ?DEBUG("Loaded lfe_comp from ~ts", [Dir]),
                             ok;
                         {error, Why} ->
-                            ?ERROR("Cannot load lfe_comp from ~s: ~p", [Dir, Why]),
+                            ?ERROR("Cannot load lfe_comp from ~ts: ~p", [Dir, Why]),
                             {error, {cannot_load_lfe_comp, Why}}
                     end;
                 [] ->

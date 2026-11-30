@@ -95,7 +95,7 @@ format_error(Reason) ->
 -spec compile_app(rebar_app_info:t(), rebar_state:t()) -> ok.
 compile_app(AppInfo, State) ->
     AppName = rebar_app_info:name(AppInfo),
-    ?DEBUG("Compiling LFE app: ~s", [AppName]),
+    ?DEBUG("Compiling LFE app: ~ts", [AppName]),
 
     %% Ensure the .app.src is compiled to .app first
     rebar_otp_app:compile(State, AppInfo),
@@ -127,10 +127,10 @@ compile_app(AppInfo, State) ->
 
     case AllFilesWithSrcDirs of
         [] ->
-            ?DEBUG("No LFE files found in ~s", [AppName]),
+            ?DEBUG("No LFE files found in ~ts", [AppName]),
             ok;
         _ ->
-            ?DEBUG("Found ~p LFE files in ~s", [length(AllFilesWithSrcDirs), AppName]),
+            ?DEBUG("Found ~p LFE files in ~ts", [length(AllFilesWithSrcDirs), AppName]),
 
             %% Validate the complete path-derived mapping before selecting a
             %% compilation path. Flat-only projects can also contain identity
@@ -327,7 +327,7 @@ get_dep_include_dirs(State) ->
             IncludeDir = filename:join(DepDir, "include"),
             case filelib:is_dir(IncludeDir) of
                 true -> 
-                    ?DEBUG("Adding dependency include dir: ~s", [IncludeDir]),
+                    ?DEBUG("Adding dependency include dir: ~ts", [IncludeDir]),
                     [IncludeDir];
                 false -> 
                     []
@@ -354,9 +354,9 @@ ensure_dep_apps_loaded(State) ->
                     %% Add to code path - this is what code:lib_dir/1 uses
                     case code:add_patha(EbinDir) of
                         true ->
-                            ?DEBUG("Added to code path: ~s", [EbinDir]);
+                            ?DEBUG("Added to code path: ~ts", [EbinDir]);
                         {error, bad_directory} ->
-                            ?WARN("Bad directory for ~s: ~s", [AppName, EbinDir])
+                            ?WARN("Bad directory for ~ts: ~ts", [AppName, EbinDir])
                     end,
 
                     %% Try to load the application if .app file exists
@@ -368,19 +368,19 @@ ensure_dep_apps_loaded(State) ->
 
                     case application:load(AppNameAtom) of
                         ok ->
-                            ?DEBUG("Loaded application: ~s", [AppName]);
+                            ?DEBUG("Loaded application: ~ts", [AppName]);
                         {error, {already_loaded, _}} ->
-                            ?DEBUG("Application already loaded: ~s", [AppName]);
+                            ?DEBUG("Application already loaded: ~ts", [AppName]);
                         {error, _Reason} ->
                             %% This is OK - as long as the path is set, include-lib will work
-                            ?DEBUG("Could not load ~s (path is set, include-lib should still work)",
+                            ?DEBUG("Could not load ~ts (path is set, include-lib should still work)",
                                    [AppName])
                     end;
                 false ->
                     %% Ebin dir doesn't exist yet - dependency not compiled
                     %% This is normal during the first compile when dependencies
                     %% are being compiled in dependency order
-                    ?DEBUG("Ebin directory does not exist for ~s (not compiled yet): ~s",
+                    ?DEBUG("Ebin directory does not exist for ~ts (not compiled yet): ~ts",
                            [AppName, EbinDir])
             end
         end,
@@ -391,7 +391,7 @@ ensure_dep_apps_loaded(State) ->
 -spec info(string()) -> iolist().
 info(Description) ->
     io_lib:format(
-        "~n~s~n"
+        "~n~ts~n"
         "~n"
         "Compiles all LFE source files in the project. Supports:~n"
         "  - Flat module structure (src/*.lfe)~n"

@@ -514,7 +514,7 @@ write_project "$SYNTAX_FLAT" syntax_flat_e2e main.lfe syntax_probe
 MAIN_RELATIVE=main.lfe
 exercise_syntax "$SYNTAX_FLAT" syntax_flat_e2e syntax_probe
 
-MATRIX_FLAT="$RUN_ROOT/consumers/matrix-flat-é"
+MATRIX_FLAT="$RUN_ROOT/consumers/matrix-flat-λ"
 write_project "$MATRIX_FLAT" matrix_flat_e2e main.lfe flat_probe
 MAIN_RELATIVE=main.lfe
 exercise_matrix "$MATRIX_FLAT" matrix_flat_e2e flat_probe flat main.lfe

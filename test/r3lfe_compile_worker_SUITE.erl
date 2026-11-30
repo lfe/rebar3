@@ -24,6 +24,7 @@
     compile_with_warnings/1,
     compile_alternative_format/1,
     compile_file_errors_format/1,
+    unicode_missing_include_diagnostic/1,
     compile_file_tracked_outputs/1,
     compile_file_tracked_zero_modules/1,
     build_compiler_opts_removes_conflicts/1,
@@ -52,6 +53,7 @@ all() ->
         compile_with_warnings,
         compile_alternative_format,
         compile_file_errors_format,
+        unicode_missing_include_diagnostic,
         compile_file_tracked_outputs,
         compile_file_tracked_zero_modules,
         build_compiler_opts_removes_conflicts,
@@ -267,6 +269,32 @@ compile_file_errors_format(Config) ->
     %% Should handle error format
     ?assertMatch({error, _, _}, Result),
 
+    ok.
+
+unicode_missing_include_diagnostic(Config) ->
+    TestDir = ?config(test_dir, Config),
+    UnicodeDir = filename:join(TestDir, "λ"),
+    Source = filename:join(UnicodeDir, "missing_include.lfe"),
+    OutDir = filename:join(UnicodeDir, "ebin"),
+    ok = filelib:ensure_dir(Source),
+    ok = filelib:ensure_dir(filename:join(OutDir, "dummy")),
+    test_utils:write_file(Source,
+        "(include-file \"missing.lfe\")\n"
+        "(defmodule unicode_missing_include)\n"
+        "(defun value () 1)\n"),
+
+    TrackOpts = #{closure => #{status => complete, snapshot => []},
+                  last_successful_inputs => [], cache_root => TestDir,
+                  success_stamp => 0},
+    {error, Errors, _Warnings} =
+        r3lfe_compile_worker:compile_file(Source, OutDir, [], TrackOpts),
+    ?assert(Errors =/= []),
+    Marker = r3lfe_incremental:marker_path(TestDir, Source),
+    ?assertNot(filelib:is_regular(Marker)),
+
+    Display = lists:flatten(
+        r3lfe_compile_worker:format_error({compilation_failed, Source})),
+    ?assert(string:find(Display, Source) =/= nomatch),
     ok.
 
 compile_file_tracked_outputs(Config) ->
