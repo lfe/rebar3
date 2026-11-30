@@ -9,15 +9,21 @@ SOURCE_SHA="$(git -C "$SOURCE_DIR" rev-parse --verify HEAD^{commit})"
 [ -z "$(git -C "$SOURCE_DIR" status --porcelain=v1 --untracked-files=all)" ] || {
     echo "candidate source is not clean" >&2; exit 1;
 }
-REBAR3_INPUT="${REBAR3:-rebar3}"
-REAL_ESCRIPT="${CI_PIN_REAL_ESCRIPT:-/opt/homebrew/bin/escript}"
-REAL_ERL="${CI_PIN_REAL_ERL:-/opt/homebrew/bin/erl}"
-if [[ "$REBAR3_INPUT" = */* ]]; then
-    REBAR3="$(cd "$(dirname "$REBAR3_INPUT")" && pwd -P)/$(basename "$REBAR3_INPUT")"
-else
-    REBAR3_PATH="$(command -v "$REBAR3_INPUT")"
-    REBAR3="$(cd "$(dirname "$REBAR3_PATH")" && pwd -P)/$(basename "$REBAR3_PATH")"
-fi
+resolve_executable() {
+    local input="$1" found
+    if [[ "$input" = */* ]]; then
+        [ -x "$input" ] || { echo "executable is missing or not executable: $input" >&2; return 1; }
+        found="$input"
+    else
+        found="$(command -v "$input")" || { echo "executable not found on PATH: $input" >&2; return 1; }
+        [ -x "$found" ] || { echo "resolved executable is not executable: $found" >&2; return 1; }
+    fi
+    printf '%s/%s\n' "$(cd "$(dirname "$found")" && pwd -P)" "$(basename "$found")"
+}
+
+REBAR3="$(resolve_executable "${REBAR3:-rebar3}")"
+REAL_ESCRIPT="$(resolve_executable "${CI_PIN_REAL_ESCRIPT:-escript}")"
+REAL_ERL="$(resolve_executable "${CI_PIN_REAL_ERL:-erl}")"
 
 TMP_PARENT="${TMPDIR:-/tmp}"
 mkdir -p "$TMP_PARENT"
@@ -128,25 +134,29 @@ PY
 }
 
 write_project() {
-    local dir="$1" order="$2" include_style="$3" cross_style="$4" erl_cross
+    local dir="$1" order="$2" include_style="$3" cross_style="$4"
+    local lfe_cross erl_cross
     mkdir -p "$dir/src" "$dir/z" "$dir/a" "$dir/include" "$dir/priv"
-    if [ "$cross_style" = two-to-three ]; then erl_cross=""; else erl_cross=", {d, 'CROSS'}"; fi
+    if [ "$cross_style" = two-to-three ]; then
+        lfe_cross="{d, 'CROSS'}"
+        erl_cross=""
+    else
+        lfe_cross="{d, 'CROSS', lfe_base}"
+        erl_cross=", {d, 'CROSS'}"
+    fi
     local first second
     if [ "$order" = za ]; then first=z; second=a; else first=a; second=z; fi
     if [ "$include_style" = direct ]; then
         cat > "$dir/rebar.config" <<REBAR
 {lfe_opts, [{i, "$first"}, {i, "$second"}, {i, "include"},
-    {d, 'MODE', base}, {d, 'CROSS', lfe_base}, debug_info]}.
+    {d, 'MODE', base}, $lfe_cross, debug_info]}.
 {lfe_include_dirs, []}.
 REBAR
     else
         cat > "$dir/rebar.config" <<REBAR
-{lfe_opts, [{d, 'MODE', base}, {d, 'CROSS', lfe_base}, debug_info]}.
+{lfe_opts, [{d, 'MODE', base}, $lfe_cross, debug_info]}.
 {lfe_include_dirs, ["$first", "$second", "include"]}.
 REBAR
-    fi
-    if [ "$cross_style" = two-to-three ]; then
-        sed -i '' "s/{d, 'CROSS', lfe_base}/{d, 'CROSS'}/" "$dir/rebar.config"
     fi
     cat >> "$dir/rebar.config" <<REBAR
 {plugins, [{rebar3_lfe, {git, "$LOCAL_GIT_URL", {ref, "$SOURCE_SHA"}}}]}.
@@ -531,12 +541,12 @@ run_rebar "$DEPENDENCY_OVERRIDE" dependency-override-native-compile compile
 OVERRIDE_DEP_BEAM="$DEPENDENCY_OVERRIDE/_build/default/lib/config_dep/ebin/dep_probe.beam"
 [ -f "$OVERRIDE_DEP_BEAM" ] || { echo "overridden dependency beam missing: $OVERRIDE_DEP_BEAM" >&2; exit 1; }
 assert_value "$DEPENDENCY_OVERRIDE" default dependency-override-root '(probe:value)' 901
-CONFIG_E2E_VALUE="$DEPENDENCY_OVERRIDE/dep-value.term" run_rebar "$DEPENDENCY_OVERRIDE" dependency-override-eval \\
+CONFIG_E2E_VALUE="$DEPENDENCY_OVERRIDE/dep-value.term" run_rebar "$DEPENDENCY_OVERRIDE" dependency-override-eval \
     lfe eval '(: file write_file (: os getenv "CONFIG_E2E_VALUE") (: erlang term_to_binary (dep_probe:value)))'
 write_value_reader
-run_escript "$RUN_ROOT" dependency-override-value-proof "$RUN_ROOT/value.escript" \\
+run_escript "$RUN_ROOT" dependency-override-value-proof "$RUN_ROOT/value.escript" \
     "$DEPENDENCY_OVERRIDE/dep-value.term" 202
-run_escript "$RUN_ROOT" dependency-override-metadata "$RUN_ROOT/metadata.escript" \\
+run_escript "$RUN_ROOT" dependency-override-metadata "$RUN_ROOT/metadata.escript" \
     "$OVERRIDE_DEP_BEAM" dep_probe debug_info dep_override bare none none
 assert_candidate_runtime "$DEPENDENCY_OVERRIDE" dependency-override default
 
