@@ -189,7 +189,8 @@ worker_lines() {
 worker_count() { worker_lines "$1" | wc -l | tr -d ' '; }
 unique_worker_count() { worker_lines "$1" | awk -F'Compiling ' '{print $2}' | sort -u | wc -l | tr -d ' '; }
 report_workers() {
-    local label="$1" log="$2" count unique out="$RUN_ROOT/logs/$label-worker-sources.txt"
+    local label="$1" log="$2" count unique out
+    out="$RUN_ROOT/logs/$label-worker-sources.txt"
     worker_lines "$log" > "$out"
     count="$(worker_count "$log")"; unique="$(unique_worker_count "$log")"
     echo "POPULATION $label app_worker_events=$count unique_app_sources=$unique log=$log sources=$out"
@@ -449,7 +450,8 @@ EXTRA
 }
 
 exercise_syntax() {
-    local dir="$1" app="$2" module="$3" main="$dir/src/main.lfe"
+    local dir="$1" app="$2" module="$3" main
+    main="$dir/src/main.lfe"
     mkdir -p "$dir/include"
     cat > "$dir/include/inert.lfe" <<'INERT'
 (defmacro should-not-load () 999)
