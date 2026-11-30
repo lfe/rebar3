@@ -90,8 +90,11 @@ artifact_entries(Source, Outputs, Marker, MarkerMeta) ->
         [{Source, Marker, MarkerMeta}].
 
 graph_record(G, Source, Marker) ->
-    case lists:member(Marker, [Target || E <- digraph:in_edges(G, Source),
-                       {_, Target, Source, artifact} <- [digraph:edge(G, E)]]) of
+    Targets = [element(2, Edge) || E <- digraph:in_edges(G, Source),
+                                   Edge <- [digraph:edge(G, E)],
+                                   element(3, Edge) =:= Source,
+                                   element(4, Edge) =:= artifact],
+    case lists:member(Marker, Targets) of
         false -> error;
         true ->
             case digraph:vertex(G, Marker) of
