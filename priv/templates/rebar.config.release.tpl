@@ -44,7 +44,7 @@
     {test, [
         {deps, [
             {proper, "~> 1.5"},
-            {ltest, "~> 0.13"}
+            {ltest, "~> 0.14"}
         ]},
         {plugins, [
             {rebar3_proper, "~> 0.12"}

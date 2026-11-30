@@ -3,7 +3,6 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
-%% CT callbacks
 -export([
     all/0,
     init_per_suite/1,
@@ -12,38 +11,37 @@
     end_per_testcase/2
 ]).
 
-%% Test cases
 -export([
     ltest_provider_registers/1,
-    ltest_requires_ltest_dependency/1,
+    ltest_provider_parses_selector_options/1,
     build_test_opts_default/1,
-    build_test_opts_with_listener/1,
-    build_test_opts_eunit_listener/1,
-    build_test_opts_unknown_listener/1,
-    build_test_opts_with_suite/1,
-    build_test_opts_with_test/1,
-    build_test_opts_with_verbose/1,
+    build_test_opts_preserves_listener_options/1,
+    build_test_opts_translates_known_test_types/1,
+    build_test_opts_preserves_invalid_test_type/1,
+    unsupported_function_selector_is_rejected/1,
+    empty_function_selector_is_rejected/1,
+    undefined_function_selector_is_ignored/1,
+    ltest_minimum_capabilities_are_required/1,
+    ltest_selector_capability_is_negotiated/1,
     add_test_paths_adds_test_dir/1,
     add_test_paths_no_test_dir/1,
     add_test_paths_multiple_apps/1,
     ltest_format_error_messages/1
 ]).
 
-%%====================================================================
-%% CT Callbacks
-%%====================================================================
-
 all() ->
     [
         ltest_provider_registers,
-        ltest_requires_ltest_dependency,
+        ltest_provider_parses_selector_options,
         build_test_opts_default,
-        build_test_opts_with_listener,
-        build_test_opts_eunit_listener,
-        build_test_opts_unknown_listener,
-        build_test_opts_with_suite,
-        build_test_opts_with_test,
-        build_test_opts_with_verbose,
+        build_test_opts_preserves_listener_options,
+        build_test_opts_translates_known_test_types,
+        build_test_opts_preserves_invalid_test_type,
+        unsupported_function_selector_is_rejected,
+        empty_function_selector_is_rejected,
+        undefined_function_selector_is_ignored,
+        ltest_minimum_capabilities_are_required,
+        ltest_selector_capability_is_negotiated,
         add_test_paths_adds_test_dir,
         add_test_paths_no_test_dir,
         add_test_paths_multiple_apps,
@@ -59,227 +57,193 @@ end_per_suite(_Config) ->
 
 init_per_testcase(_TestCase, Config) ->
     TestDir = test_utils:create_temp_dir("ltest"),
-    [{test_dir, TestDir} | Config].
+    [{test_dir, TestDir}, {code_path_before, code:get_path()} | Config].
 
 end_per_testcase(_TestCase, Config) ->
     TestDir = ?config(test_dir, Config),
-    test_utils:cleanup_temp_dir(TestDir),
+    Paths = ?config(code_path_before, Config),
+    lists:foreach(
+        fun(Path) ->
+            case lists:member(Path, Paths) of
+                true -> ok;
+                false -> true = code:del_path(Path)
+            end
+        end,
+        code:get_path()
+    ),
+    ok = test_utils:cleanup_temp_dir(TestDir),
     ok.
-
-%%====================================================================
-%% Test Cases
-%%====================================================================
 
 ltest_provider_registers(_Config) ->
     State = rebar_state:new(),
-
     {ok, State1} = r3lfe_prv_ltest:init(State),
-
-    Providers = rebar_state:providers(State1),
-    ?assert(length(Providers) > 0),
+    Provider = get_ltest_provider(State1),
+    Opts = providers:opts(Provider),
+    ?assert(lists:keymember(module, 1, Opts)),
+    ?assert(lists:keymember(suite, 1, Opts)),
+    ?assert(lists:keymember('test-type', 1, Opts)),
+    ?assert(lists:keymember(test, 1, Opts)),
     ok.
 
-ltest_requires_ltest_dependency(_Config) ->
-    %% Test that running without ltest shows error
-
-    %% Unload ltest if loaded
-    case code:is_loaded(ltest) of
-        {file, _} -> code:purge(ltest), code:delete(ltest);
-        false -> ok
-    end,
-
-    State = rebar_state:new(),
-    {ok, State1} = r3lfe_prv_ltest:init(State),
-
-    Result = r3lfe_prv_ltest:do(State1),
-
-    %% Should fail if ltest not available
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            %% ltest is available, can't test error case
-            ct:pal("ltest is available, skipping error test");
-        {error, _} ->
-            %% Should get error about missing ltest
-            ?assertMatch({error, _}, Result)
-    end,
+ltest_provider_parses_selector_options(_Config) ->
+    Opts = providers:opts(get_ltest_provider_from_new_state()),
+    {ok, {Parsed, []}} = getopt:parse(
+        Opts,
+        ["--module=alpha,beta", "--suite=beta,alpha", "--test-type=all"]
+    ),
+    ?assertEqual(
+        [
+            {module, "alpha,beta"},
+            {suite, "beta,alpha"},
+            {'test-type', "all"}
+        ],
+        Parsed
+    ),
+    {ok, {EmptyTest, []}} = getopt:parse(Opts, ["--test="]),
+    ?assertEqual([{test, ""}], EmptyTest),
+    ?assertMatch({error, _}, getopt:parse(Opts, ["--test"])),
     ok.
 
 build_test_opts_default(_Config) ->
-    %% Test build_test_opts with default options
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            %% Should contain default options from ltest
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+    ?assertEqual(#{}, r3lfe_prv_ltest:build_test_opts([])),
+    ok.
 
-build_test_opts_with_listener(_Config) ->
-    %% Test build_test_opts with ltest listener
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{listener, ltest}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            %% Should have test-listener set to ltest-listener
-            ?assertEqual('ltest-listener', maps:get('test-listener', Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+build_test_opts_preserves_listener_options(_Config) ->
+    ?assertEqual(
+        #{listener => ltest, 'test-listener' => 'ltest-listener', verbose => true},
+        r3lfe_prv_ltest:build_test_opts([{listener, ltest}, {verbose, true}])
+    ),
+    ?assertEqual(
+        #{listener => eunit, 'test-listener' => eunit_surefire},
+        r3lfe_prv_ltest:build_test_opts([{listener, eunit}])
+    ),
+    ?assertEqual(
+        #{listener => unknown},
+        r3lfe_prv_ltest:build_test_opts([{listener, unknown}])
+    ),
+    ok.
 
-build_test_opts_eunit_listener(_Config) ->
-    %% Test build_test_opts with eunit listener
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{listener, eunit}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            %% Should have test-listener set to eunit_surefire
-            ?assertEqual(eunit_surefire, maps:get('test-listener', Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+build_test_opts_translates_known_test_types(_Config) ->
+    ?assertEqual(
+        [{"unit", unit}, {"system", system}, {"integration", integration}, {"all", all}],
+        [
+            {Value, maps:get('test-type', r3lfe_prv_ltest:build_test_opts([
+                {'test-type', Value}
+            ]))}
+         || Value <- ["unit", "system", "integration", "all"]
+        ]
+    ),
+    ?assertEqual(
+        #{module => "one", suite => "two"},
+        r3lfe_prv_ltest:build_test_opts([{module, "one"}, {suite, "two"}])
+    ),
+    ok.
 
-build_test_opts_unknown_listener(_Config) ->
-    %% Test build_test_opts with unknown listener type
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{listener, unknown_listener}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            %% Should still return a map and use default
-            ?assert(is_map(Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+build_test_opts_preserves_invalid_test_type(_Config) ->
+    Opts = r3lfe_prv_ltest:build_test_opts([{'test-type', "ALL"}]),
+    ?assertEqual("ALL", maps:get('test-type', Opts)),
+    ok.
 
-build_test_opts_with_suite(_Config) ->
-    %% Test build_test_opts with suite option
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{suite, "my_test_suite"}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            ?assertEqual("my_test_suite", maps:get(suite, Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+unsupported_function_selector_is_rejected(_Config) ->
+    ?assertMatch(
+        {error, "--test/-t function selection is unsupported; ltest has no supported function-selector API."},
+        r3lfe_prv_ltest:validate_test_option(#{test => "known_test"})
+    ),
+    ok.
 
-build_test_opts_with_test(_Config) ->
-    %% Test build_test_opts with specific test option
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{test, "my_specific_test"}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            ?assertEqual("my_specific_test", maps:get(test, Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+empty_function_selector_is_rejected(_Config) ->
+    ?assertMatch(
+        {error, "--test/-t function selection is unsupported; ltest has no supported function-selector API."},
+        r3lfe_prv_ltest:validate_test_option(#{test => ""})
+    ),
+    ok.
 
-build_test_opts_with_verbose(_Config) ->
-    %% Test build_test_opts with verbose option
-    case code:ensure_loaded(ltest) of
-        {module, ltest} ->
-            Opts = [{verbose, true}],
-            Result = r3lfe_prv_ltest:build_test_opts(Opts),
-            ?assert(is_map(Result)),
-            ?assertEqual(true, maps:get(verbose, Result)),
-            ok;
-        {error, _} ->
-            ct:pal("ltest not available, skipping test")
-    end.
+undefined_function_selector_is_ignored(_Config) ->
+    ?assertEqual(ok, r3lfe_prv_ltest:validate_test_option(#{test => undefined})),
+    ?assertEqual(ok, r3lfe_prv_ltest:validate_test_option(#{})),
+    ok.
+
+ltest_minimum_capabilities_are_required(_Config) ->
+    ?assertMatch(
+        {error, "ltest 0.14.0 or newer is required: the loaded ltest module lacks run/1 or adapt-run-result/1. Upgrade the test dependency."},
+        r3lfe_prv_ltest:validate_ltest_capabilities([])
+    ),
+    ?assertEqual(
+        ok,
+        r3lfe_prv_ltest:validate_ltest_capabilities([
+            {run, 1}, {'adapt-run-result', 1}
+        ])
+    ),
+    ?assertMatch(
+        {error, _},
+        r3lfe_prv_ltest:validate_ltest_capabilities([{run, 1}])
+    ),
+    ok.
+
+ltest_selector_capability_is_negotiated(_Config) ->
+    Basic = [{run, 1}, {'adapt-run-result', 1}],
+    ?assertEqual(ok, r3lfe_prv_ltest:validate_selector_capability(#{}, Basic)),
+    ?assertMatch(
+        {error, "module/suite selection requires a selector-capable ltest library; published ltest 0.14.0 supports ordinary runs but not selectors."},
+        r3lfe_prv_ltest:validate_selector_capability(#{module => ""}, Basic)
+    ),
+    ?assertEqual(
+        ok,
+        r3lfe_prv_ltest:validate_selector_capability(
+            #{suite => "sample"}, Basic ++ [{'normalize-selectors', 1}]
+        )
+    ),
+    ok.
 
 add_test_paths_adds_test_dir(Config) ->
     TestDir = ?config(test_dir, Config),
-
-    %% Create test directory
     TestSubDir = filename:join(TestDir, "test"),
     ok = filelib:ensure_dir(filename:join(TestSubDir, "dummy")),
     ok = file:write_file(filename:join(TestSubDir, "dummy"), <<>>),
-
-    %% Create app
     {ok, AppInfo} = rebar_app_info:new(test_app, "0.1.0", TestDir),
-    State = rebar_state:new(),
-    State1 = rebar_state:project_apps(State, [AppInfo]),
-
-    %% Get current code path before
-    PathsBefore = code:get_path(),
-
-    %% Call add_test_paths
+    State1 = rebar_state:project_apps(rebar_state:new(), [AppInfo]),
     ok = r3lfe_prv_ltest:add_test_paths(State1),
-
-    %% Verify test path was added
-    PathsAfter = code:get_path(),
-    ?assert(length(PathsAfter) >= length(PathsBefore)),
-    ?assert(lists:member(TestSubDir, PathsAfter)),
-
+    ?assert(lists:member(TestSubDir, code:get_path())),
     ok.
 
 add_test_paths_no_test_dir(Config) ->
-    TestDir = ?config(test_dir, Config),
-
-    %% Create app WITHOUT test directory
-    {ok, AppInfo} = rebar_app_info:new(test_app, "0.1.0", TestDir),
-    State = rebar_state:new(),
-    State1 = rebar_state:project_apps(State, [AppInfo]),
-
-    %% Should not fail even if test dir doesn't exist
-    ok = r3lfe_prv_ltest:add_test_paths(State1),
-
+    {ok, AppInfo} = rebar_app_info:new(test_app, "0.1.0", ?config(test_dir, Config)),
+    State1 = rebar_state:project_apps(rebar_state:new(), [AppInfo]),
+    ?assertEqual(ok, r3lfe_prv_ltest:add_test_paths(State1)),
     ok.
 
 add_test_paths_multiple_apps(Config) ->
     TestDir = ?config(test_dir, Config),
-
-    %% Create first app with test dir
-    App1Dir = filename:join(TestDir, "app1"),
-    TestDir1 = filename:join(App1Dir, "test"),
-    ok = filelib:ensure_dir(filename:join(TestDir1, "dummy")),
-    ok = file:write_file(filename:join(TestDir1, "dummy"), <<>>),
-
-    %% Create second app with test dir
-    App2Dir = filename:join(TestDir, "app2"),
-    TestDir2 = filename:join(App2Dir, "test"),
-    ok = filelib:ensure_dir(filename:join(TestDir2, "dummy")),
-    ok = file:write_file(filename:join(TestDir2, "dummy"), <<>>),
-
-    %% Create apps
-    {ok, AppInfo1} = rebar_app_info:new(app1, "0.1.0", App1Dir),
-    {ok, AppInfo2} = rebar_app_info:new(app2, "0.1.0", App2Dir),
-
-    State = rebar_state:new(),
-    State1 = rebar_state:project_apps(State, [AppInfo1, AppInfo2]),
-
-    %% Call add_test_paths
+    AppDirs = [filename:join(TestDir, Name) || Name <- ["app1", "app2"]],
+    TestDirs = [filename:join(AppDir, "test") || AppDir <- AppDirs],
+    lists:foreach(
+        fun(Dir) ->
+            ok = filelib:ensure_dir(filename:join(Dir, "dummy")),
+            ok = file:write_file(filename:join(Dir, "dummy"), <<>>)
+        end,
+        TestDirs
+    ),
+    Apps = [
+        begin
+            {ok, App} = rebar_app_info:new(Name, "0.1.0", Dir),
+            App
+        end
+     || {Name, Dir} <- lists:zip([app1, app2], AppDirs)
+    ],
+    State1 = rebar_state:project_apps(rebar_state:new(), Apps),
     ok = r3lfe_prv_ltest:add_test_paths(State1),
-
-    %% Verify both test paths were added
-    PathsAfter = code:get_path(),
-    ?assert(lists:member(TestDir1, PathsAfter)),
-    ?assert(lists:member(TestDir2, PathsAfter)),
-
+    lists:foreach(fun(Dir) -> ?assert(lists:member(Dir, code:get_path())) end, TestDirs),
     ok.
 
 ltest_format_error_messages(_Config) ->
-    %% Test error message formatting
-    Error1 = {test_failed, "module_test"},
-    Error2 = {suite_not_found, "my_suite"},
-    Error3 = unknown_error,
-
-    Msg1 = r3lfe_prv_ltest:format_error(Error1),
-    Msg2 = r3lfe_prv_ltest:format_error(Error2),
-    Msg3 = r3lfe_prv_ltest:format_error(Error3),
-
-    ?assert(is_list(Msg1)),
-    ?assert(is_list(Msg2)),
-    ?assert(is_list(Msg3)),
-
+    ?assert(is_list(r3lfe_prv_ltest:format_error({test_failed, "module_test"}))),
+    ?assertEqual("clear reason", r3lfe_prv_ltest:format_error("clear reason")),
+    ?assertEqual("clear reason", r3lfe_prv_ltest:format_error(["clear ", "reason"])),
+    ?assert(is_list(r3lfe_prv_ltest:format_error(unexpected_result))),
     ok.
+
+get_ltest_provider_from_new_state() ->
+    get_ltest_provider(element(2, r3lfe_prv_ltest:init(rebar_state:new()))).
+
+get_ltest_provider(State) ->
+    providers:get_provider(ltest, rebar_state:providers(State), lfe).

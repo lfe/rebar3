@@ -242,23 +242,45 @@ rebar3 lfe ltest [OPTIONS]
 ```
 
 **Requirements:**
-- `{ltest, "~> 0.13"}` in deps
+- Add `{ltest, "~> 0.14"}` to the test profile dependencies. ltest remains an
+  optional dependency owned by each consuming project.
+- Published ltest 0.14.0 provides truthful pass/failure results for ordinary
+  runs. Module selection is available only when the loaded ltest exports its
+  selector capability; published 0.14.0 does not.
 
 **Options:**
-- `--suite NAME` - Specific test suite
-- `--test NAME` - Specific test
+- `--module NAME` or `-m NAME` - Select one or more test modules (requires
+  selector-capable ltest)
+- `--suite NAME` or `-s NAME` - Alias for `--module`
+- `--test-type TYPE` or `-T TYPE` - Select `unit`, `system`, `integration`, or
+  `all`
+- `--test NAME` or `-t NAME` - Function selection is unsupported and is
+  rejected before tests run
 - `--verbose` - Detailed output
+
+Without `--test-type`, ltest runs the default `unit` group. A test type selects
+the group of tests; `--module` narrows that group to named modules when the
+loaded library supports selectors. The provider checks the API at runtime and
+fails before running tests when a requested module selector is unsupported.
+It never widens an unsupported selector into an all-tests run. A failing test
+returns a nonzero command result when used by rebar3.
 
 **Examples:**
 ```bash
-# Run all tests
-rebar3 lfe ltest
+# Run the default unit group
+rebar3 as test lfe ltest
 
-# Run specific suite
-rebar3 lfe ltest --suite integration
+# Run all test groups
+rebar3 as test lfe ltest --test-type all
+
+# Select a module with a selector-capable ltest library
+rebar3 as test lfe ltest --module calculator_tests
+
+# The suite spelling is an alias for module selection
+rebar3 as test lfe ltest --suite calculator_tests
 
 # Verbose output
-rebar3 lfe ltest --verbose
+rebar3 as test lfe ltest --verbose
 ```
 
 ### release
