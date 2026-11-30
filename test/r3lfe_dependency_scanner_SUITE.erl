@@ -22,6 +22,8 @@
          scan_content_syntax_agreement/1,
          scanner_rejects_reader_evaluation/1,
          scan_closure_transitive/1,
+         scan_closure_generated_include/1,
+         scan_closure_transitive_hrl/1,
          classify_include_patterns/1,
          scan_file_with_cache_disabled/1,
          scan_content_complex_patterns/1,
@@ -49,6 +51,8 @@ all() ->
      scan_content_syntax_agreement,
      scanner_rejects_reader_evaluation,
      scan_closure_transitive,
+     scan_closure_generated_include,
+     scan_closure_transitive_hrl,
      classify_include_patterns,
      scan_file_with_cache_disabled,
      scan_content_complex_patterns,
@@ -455,13 +459,15 @@ scan_content_syntax_agreement(_Config) ->
     Content =
         ";; (include-file \"comment.lfe\")\n"
         "(defmodule syntax-agreement (export (value 0))\n"
-        "  (include-file \"space.lfe\")\n"
+        "  (include-file \"attribute-data.lfe\")\n"
         "  (defun value () \"(include-file \\\"string.lfe\\\")\"))\n"
         "'(include-file \"quoted.lfe\")\n"
         "`(include-lib \"quoted/library.lfe\")\n"
-        "(progn (include-file \"progn.lfe\"))\n",
+        "(progn (include-file \"progn.lfe\") (include-file \"unicodé.lfe\"))\n",
     Includes = r3lfe_dependency_scanner:scan_content(Content),
-    ?assertEqual([{include_file, "space.lfe"}, {include_file, "progn.lfe"}], Includes),
+    ?assertEqual([{include_file, "progn.lfe"}, {include_file, "unicodé.lfe"}], Includes),
+    ?assertEqual([], r3lfe_dependency_scanner:parse_include_forms(
+        "(include-file (list \"generated.lfe\"))\n")),
     ok.
 
 scanner_rejects_reader_evaluation(_Config) ->
@@ -481,7 +487,8 @@ scan_closure_transitive(Config) ->
     Middle = filename:join(SrcDir, "middle.lfe"),
     Leaf = filename:join(IncludeDir, "leaf.lfe"),
     test_utils:write_file(Source,
-        "(defmodule closure (export (value 0)) (include-file \"middle.lfe\")\n"
+        "(include-file \"middle.lfe\")\n"
+        "(defmodule closure (export (value 0))\n"
         "  (defun value () 'ok))\n"),
     test_utils:write_file(Middle, "(include-file \"leaf.lfe\")\n"),
     test_utils:write_file(Leaf, "(defrecord leaf value)\n"),
@@ -492,4 +499,31 @@ scan_closure_transitive(Config) ->
     ?assert(lists:member(filename:absname(Source), Files)),
     ?assert(lists:member(filename:absname(Middle), Files)),
     ?assert(lists:member(filename:absname(Leaf), Files)),
+    ok.
+
+scan_closure_generated_include(Config) ->
+    TestDir = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(TestDir),
+    AppDir = maps:get(dir, AppData),
+    Source = filename:join(maps:get(src_dir, AppData), "generated.lfe"),
+    test_utils:write_file(Source, "(include-file (list \"generated.lfe\"))\n"),
+    Result = r3lfe_dependency_scanner:scan_closure(Source, AppDir, [], #{cache => false}),
+    ?assertEqual(conservative, maps:get(status, Result)),
+    ok.
+
+scan_closure_transitive_hrl(Config) ->
+    TestDir = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(TestDir),
+    AppDir = maps:get(dir, AppData),
+    Source = filename:join(maps:get(src_dir, AppData), "hrl-root.lfe"),
+    Hrl = filename:join(maps:get(include_dir, AppData), "root.hrl"),
+    Leaf = filename:join(maps:get(include_dir, AppData), "leaf.hrl"),
+    test_utils:write_file(Source, "(include-file \"root.hrl\")\n(defmodule hrl-root)\n"),
+    test_utils:write_file(Hrl, "-include(\"leaf.hrl\").\n"),
+    test_utils:write_file(Leaf, "-define(LEAF, 1).\n"),
+    Result = r3lfe_dependency_scanner:scan_closure(
+        Source, AppDir, [maps:get(include_dir, AppData)], #{cache => false}),
+    ?assertEqual(complete, maps:get(status, Result)),
+    ?assert(lists:member(filename:absname(Hrl), maps:get(files, Result))),
+    ?assert(lists:member(filename:absname(Leaf), maps:get(files, Result))),
     ok.

@@ -105,17 +105,23 @@ parse_forms(Tokens, Acc) ->
 literal_includes(Form) -> [I || F <- literal_forms(Form), I <- maybe_include(F)].
 literal_forms(['progn' | Forms]) -> lists:append([literal_forms(F) || F <- Forms]);
 literal_forms([Head | _]) when Head =:= 'quote'; Head =:= 'backquote' -> [];
-literal_forms(['include-file', _] = Form) -> [Form];
-literal_forms(['include-lib', _] = Form) -> [Form];
-literal_forms([Head | Tail]) when Head =:= 'defmodule' ->
-    lists:append([literal_forms(F) || F <- module_forms(Tail)]);
+literal_forms(['include-file', Path] = Form) ->
+    case is_lfe_string(Path) of true -> [Form]; false -> [] end;
+literal_forms(['include-lib', Path] = Form) ->
+    case is_lfe_string(Path) of true -> [Form]; false -> [] end;
 literal_forms(_) -> [].
-module_forms([Name | Forms]) when is_atom(Name) -> Forms;
-module_forms(Forms) -> Forms.
 maybe_include(Form) -> case literal_include(Form) of none -> []; I -> [I] end.
-literal_include(['include-file', Path]) when is_list(Path) -> {include_file, Path};
-literal_include(['include-lib', Path]) when is_list(Path) -> {include_lib, Path};
+literal_include(['include-file', Path]) ->
+    case is_lfe_string(Path) of true -> {include_file, Path}; false -> none end;
+literal_include(['include-lib', Path]) ->
+    case is_lfe_string(Path) of true -> {include_lib, Path}; false -> none end;
 literal_include(_) -> none.
+
+is_lfe_string([]) -> true;
+is_lfe_string([C | Rest]) when is_integer(C), C >= 0, C =< 16#10ffff,
+                               not (C >= 16#d800 andalso C =< 16#dfff) ->
+    is_lfe_string(Rest);
+is_lfe_string(_) -> false.
 
 scan_one(Path, State0) ->
     Abs = filename:absname(Path),
@@ -169,10 +175,14 @@ scan_forms([Form | Rest], State0) ->
         conservative -> conservative(State0)
     end.
 scan_form(['progn' | Forms], State) -> scan_nested(Forms, State);
-scan_form(['include-file', Path], State) when is_list(Path) -> include({include_file, Path}, State);
-scan_form(['include-lib', Path], State) when is_list(Path) -> include({include_lib, Path}, State);
+scan_form(['include-file', Path], State) ->
+    case is_lfe_string(Path) of true -> include({include_file, Path}, State); false -> conservative end;
+scan_form(['include-lib', Path], State) ->
+    case is_lfe_string(Path) of true -> include({include_lib, Path}, State); false -> conservative end;
 scan_form([Head | _], State) when Head =:= 'quote'; Head =:= 'backquote' -> {ok, State};
-scan_form([Head | _] = Form, State) when Head =:= 'defmodule' -> scan_nested(module_forms(tl(Form)), State);
+%% defmodule's remaining forms are metadata/attributes; lfe_macro expands them
+%% as define-module data rather than executable include forms.
+scan_form(['defmodule' | _], State) -> {ok, State};
 scan_form([Head | _], State) when Head =:= 'defun'; Head =:= 'defmacro'; Head =:= 'defsyntax';
                                   Head =:= 'defrecord'; Head =:= 'deftype'; Head =:= 'defspec' -> {ok, State};
 scan_form([Head | _], _State) when Head =:= 'eval-when-compile' -> conservative;
@@ -186,12 +196,7 @@ scan_nested([Form | Rest], State0) ->
     end.
 is_known_top_level([Head | _]) when Head =:= 'defmodule'; Head =:= 'defun'; Head =:= 'defmacro';
                                         Head =:= 'defrecord'; Head =:= 'deftype'; Head =:= 'defspec';
-                                        Head =:= 'defsyntax'; Head =:= 'include-file'; Head =:= 'include-lib';
-                                        Head =:= 'progn'; Head =:= 'export'; Head =:= 'export-type';
-                                        Head =:= 'import'; Head =:= 'behaviour'; Head =:= 'behavior';
-                                        Head =:= 'compile'; Head =:= 'on_load'; Head =:= 'doc';
-                                        Head =:= 'type'; Head =:= 'opaque'; Head =:= 'record';
-                                        Head =:= 'attribute'; Head =:= 'module'; Head =:= 'author' -> true;
+                                        Head =:= 'progn' -> true;
 is_known_top_level(_) -> false.
 
 include(Form, State0) ->

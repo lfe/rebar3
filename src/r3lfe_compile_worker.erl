@@ -38,13 +38,17 @@ compile_file(Source, OutDir, Opts, ExtraOpts) ->
     case compile_file_tracked(Source, OutDir, Opts, ExtraOpts) of
         {ok, _Outputs, []} -> ok;
         {ok, _Outputs, Warnings} -> {ok, Warnings};
+        {tracked, _Tracked, []} -> ok;
+        {tracked, _Tracked, Warnings} -> {ok, Warnings};
         {error, Errors, Warnings} -> {error, Errors, Warnings}
     end.
 
 %% Same compilation and diagnostics as compile_file/4, with the module names
 %% returned by LFE so callers can track the artifacts actually emitted.
 -spec compile_file_tracked(file:filename(), file:filename(), compile_opts(), map()) ->
-    {ok, [file:filename()], [lfe_warning()]} | {error, [lfe_error()], [lfe_warning()]}.
+    {ok, [file:filename()], [lfe_warning()]} |
+    {tracked, [{file:filename(), file:filename(), term()}], [lfe_warning()]} |
+    {error, [lfe_error()], [lfe_warning()]}.
 compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
     %% Ensure output directory exists
     ok = r3lfe_paths:ensure_dir(OutDir),
@@ -59,25 +63,11 @@ compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
     %% Call LFE compiler
     %% LFE compiler can return various formats
     case lfe_comp:file(Source, CompilerOpts) of
-        {ok, Modules, []} ->
-            %% Successful compilation, no warnings (LFE returns empty list)
-            ?DEBUG("Successfully compiled ~s", [Source]),
-            {ok, output_paths(OutDir, Modules), []};
-
         {ok, Modules, Warnings} when is_list(Warnings) ->
-            ?DEBUG("Compiled ~s with warnings", [Source]),
-            {ok, output_paths(OutDir, Modules), normalize_warnings(Warnings)};
+            successful_compile(Source, OutDir, Modules, Warnings, ExtraOpts);
 
         {ok, Module} ->
-            %% Successful compilation, no warnings (alternative format)
-            ?DEBUG("Successfully compiled ~s -> ~s", [Source, Module]),
-            {ok, output_paths(OutDir, Module), []};
-
-        {ok, Module, Warnings} when Warnings =/= [], not is_list(Warnings) ->
-            %% Successful compilation with warnings
-            ?DEBUG("Compiled ~s -> ~s with warnings", [Source, Module]),
-            FormattedWarnings = format_warnings([Warnings]),
-            {ok, output_paths(OutDir, Module), FormattedWarnings};
+            successful_compile(Source, OutDir, Module, [], ExtraOpts);
 
         {error, Errors, Warnings} ->
             %% Compilation failed
@@ -107,24 +97,65 @@ compile_file_tracked(Source, OutDir, Opts, ExtraOpts) ->
                 NestedErrors
             ),
             FormattedErrors = format_errors(FileErrors),
-            {error, FormattedErrors, []}
+            {error, FormattedErrors, []};
+        Other ->
+            tracking_error(Source, {unknown_lfe_result, Other})
     end.
 
-output_paths(OutDir, Modules) ->
-    Names = module_names(Modules),
-    [filename:join(OutDir, Name ++ ".beam") || Name <- lists:usort(Names)].
+successful_compile(Source, OutDir, Modules, Warnings, ExtraOpts) ->
+    case output_paths(OutDir, Modules) of
+        {ok, Outputs} ->
+            FormattedWarnings = normalize_warnings(Warnings),
+            case tracking_result(Source, OutDir, Outputs, ExtraOpts) of
+                {ok, Tracked} -> {tracked, Tracked, FormattedWarnings};
+                none -> {ok, Outputs, FormattedWarnings};
+                {error, Reason} -> tracking_error(Source, Reason)
+            end;
+        {error, Reason} -> tracking_error(Source, {unknown_success_shape, Reason})
+    end.
 
-module_names([]) -> [];
-module_names(Name) when is_atom(Name) -> [atom_to_list(Name)];
-module_names(Name) when is_binary(Name) -> [binary_to_list(Name)];
+tracking_result(Source, EbinDir, Outputs,
+                #{closure := #{status := complete, snapshot := Snapshot},
+                  last_successful_inputs := PreviousInputs,
+                  cache_root := CacheRoot, success_stamp := Stamp}) ->
+    r3lfe_incremental:track_success(
+        Source, CacheRoot, EbinDir, Snapshot, Outputs, Stamp, PreviousInputs);
+tracking_result(Source, EbinDir, Outputs,
+                #{closure := #{status := conservative, snapshot := Snapshot},
+                  last_successful_inputs := PreviousInputs,
+                  cache_root := CacheRoot, success_stamp := Stamp}) ->
+    r3lfe_incremental:track_conservative(
+        Source, CacheRoot, EbinDir, Snapshot, Outputs, Stamp, PreviousInputs);
+tracking_result(_Source, _EbinDir, _Outputs, _ExtraOpts) -> none.
+
+tracking_error(Source, Reason) ->
+    {error, [{Source, [{0, ?MODULE, {tracking_failed, Reason}}]}], []}.
+
+output_paths(OutDir, Modules) ->
+    case module_names(Modules) of
+        {ok, Names} ->
+            {ok, [filename:join(OutDir, Name ++ ".beam") || Name <- lists:usort(Names)]};
+        Error -> Error
+    end.
+
+module_names([]) -> {ok, []};
+module_names(Name) when is_atom(Name) -> {ok, [atom_to_list(Name)]};
+module_names(Name) when is_binary(Name) -> {ok, [binary_to_list(Name)]};
 module_names(Name) when is_list(Name) ->
     case io_lib:char_list(Name) of
-        true -> [Name];
-        false -> lists:append([module_names(Item) || Item <- Name])
+        true -> {ok, [Name]};
+        false -> module_names_list(Name, [])
     end;
 module_names({ok, Name}) -> module_names(Name);
 module_names({ok, Name, _}) -> module_names(Name);
-module_names(_) -> [].
+module_names(Other) -> {error, Other}.
+
+module_names_list([], Acc) -> {ok, lists:append(lists:reverse(Acc))};
+module_names_list([Item | Rest], Acc) ->
+    case module_names(Item) of
+        {ok, Names} -> module_names_list(Rest, [Names | Acc]);
+        Error -> Error
+    end.
 
 normalize_warnings(Items) ->
     NonEmpty = [Item || Item <- Items, not empty_warning(Item)],

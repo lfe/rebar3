@@ -1,79 +1,93 @@
 -module(r3lfe_incremental).
 
--export([marker_path/2, track_success/4, track_conservative/2, fresh/4,
-         clean_source/2, artifact_ext/0]).
+-export([artifact_ext/0, marker_path/2, recorded_inputs/3,
+         track_success/7, track_conservative/7, fresh/6]).
 
 -define(VERSION, 1).
 -define(MARKER_EXT, ".r3lfe-complete").
 
+-type snapshot() :: [{file:filename(), term()}].
+-type artifact() :: {file:filename(), file:filename(), term()}.
+
+-spec artifact_ext() -> string().
 artifact_ext() -> ?MARKER_EXT.
 
-clean_source(Source, CacheRoot) ->
-    Marker = marker_path(CacheRoot, Source),
-    case file:read_file(Marker) of
-        {ok, Bytes} ->
-            case safe_record(Bytes) of
-                {ok, #{version := ?VERSION, source := SourceAbs, outputs := Outputs}} ->
-                    case SourceAbs =:= filename:absname(Source) of
-                        true ->
-                            [file:delete(Path) || Path <- Outputs],
-                            _ = file:delete(Marker),
-                            {ok, Outputs};
-                        false -> {error, invalid_marker}
-                    end;
-                _ -> {error, invalid_marker}
-            end;
-        {error, enoent} -> not_found;
-        {error, Reason} -> {error, Reason}
-    end.
-
-marker_path(OutDir, Source) ->
-    CacheDir = rebar_dir:local_cache_dir(OutDir),
+-spec marker_path(file:filename(), file:filename()) -> file:filename().
+marker_path(CacheRoot, Source) ->
+    CacheDir = rebar_dir:local_cache_dir(CacheRoot),
     Hash = hex(crypto:hash(sha256, filename:absname(Source))),
     filename:join([CacheDir, "r3lfe", Hash ++ ?MARKER_EXT]).
 
-track_success(Source, OutDir, Snapshot, Outputs) ->
-    Marker = marker_path(OutDir, Source),
-    Record = #{version => ?VERSION, source => filename:absname(Source),
-               inputs => Snapshot, outputs => Outputs},
-    case filelib:ensure_dir(Marker) of
-        ok ->
-            case file:write_file(Marker, term_to_binary(Record), [raw]) of
-                ok ->
-                    BeamEntries = [{Source, Target, #{kind => beam}} || Target <- Outputs],
-                    MarkerEntry = {Source, Marker, #{kind => marker, record => Record}},
-                    {ok, BeamEntries ++ [MarkerEntry]};
-                {error, Reason} -> {error, {marker_write, Marker, Reason}}
-            end;
-        {error, Reason} -> {error, {marker_dir, Marker, Reason}}
+-spec recorded_inputs(digraph:graph(), file:filename(), file:filename()) -> snapshot().
+recorded_inputs(G, Source, CacheRoot) ->
+    Marker = marker_path(CacheRoot, Source),
+    case graph_record(G, Source, Marker) of
+        {ok, #{kind := marker, version := ?VERSION}=Meta} ->
+            maps:get(last_successful_inputs, Meta, maps:get(inputs, Meta, []));
+        _ -> []
     end.
 
-track_conservative(Source, Outputs) ->
-    {ok, [{Source, Target, #{kind => beam}} || Target <- Outputs]}.
+%% Called only after LFE reports success. The marker has no payload; the native
+%% DAG artifact metadata below is the sole durable owner of completion state.
+-spec track_success(file:filename(), file:filename(), file:filename(),
+                    snapshot(), [file:filename()], term(), snapshot()) ->
+    {ok, [artifact()]} | {error, term()}.
+track_success(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp, PreviousInputs) ->
+    track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
+          PreviousInputs, complete).
 
-fresh(G, Source, OutDir, #{status := complete, files := _Files, snapshot := Snapshot}) ->
-    Marker = marker_path(OutDir, Source),
-    case {digraph:vertex(G, Source), file:read_file(Marker)} of
-        {{Source, SourceStamp}, {ok, Bytes}} ->
-            case safe_record(Bytes) of
-                {ok, #{version := ?VERSION, source := AbsSource,
-                       inputs := Snapshot, outputs := Outputs} = Record} ->
-                    case AbsSource =:= filename:absname(Source) andalso
-                         graph_record(G, Source, Marker) =:= {ok, Record} of
-                        true -> outputs_current(Outputs, SourceStamp);
-                        false -> false
+-spec track_conservative(file:filename(), file:filename(), file:filename(),
+                         snapshot(), [file:filename()], term(), snapshot()) ->
+    {ok, [artifact()]} | {error, term()}.
+track_conservative(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
+                   PreviousInputs) ->
+    track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
+          PreviousInputs, conservative).
+
+track(Source, CacheRoot, EbinDir, Snapshot, Outputs0, SuccessStamp,
+      PreviousInputs, Status) ->
+    case normalize_outputs(EbinDir, Outputs0) of
+        {error, _}=Error -> Error;
+        {ok, Outputs} ->
+            Marker = marker_path(CacheRoot, Source),
+            LastSuccessfulInputs = case Status of
+                complete -> Snapshot;
+                conservative -> PreviousInputs
+            end,
+            Meta = #{kind => marker, version => ?VERSION, status => Status,
+                     inputs => Snapshot, last_successful_inputs => LastSuccessfulInputs,
+                     outputs => Outputs, stamp => SuccessStamp},
+            case filelib:ensure_dir(Marker) of
+                ok ->
+                    case file:write_file(Marker, <<>>) of
+                        ok -> {ok, artifact_entries(Source, Outputs, Marker, Meta)};
+                        {error, Reason} -> {error, {marker_write, Marker, Reason}}
                     end;
-                _ -> false
-            end;
-        _ -> false
-    end;
-fresh(_G, _Source, _OutDir, _Closure) -> false.
+                {error, Reason} -> {error, {marker_dir, Marker, Reason}}
+            end
+    end.
 
-safe_record(Bytes) ->
-    try binary_to_term(Bytes, [safe]) of
-        Record when is_map(Record) -> {ok, Record};
-        _ -> error
-    catch _:_ -> error end.
+-spec fresh(digraph:graph(), file:filename(), file:filename(), file:filename(),
+            map(), term()) -> boolean().
+fresh(G, Source, CacheRoot, EbinDir,
+      #{status := complete, snapshot := Snapshot}, CurrentStamp) ->
+    Marker = marker_path(CacheRoot, Source),
+    case filelib:is_regular(Marker) of
+        false -> false;
+        true ->
+            case graph_record(G, Source, Marker) of
+                {ok, #{kind := marker, version := ?VERSION, status := complete,
+                       inputs := Snapshot,
+                       outputs := Outputs, stamp := CurrentStamp}} ->
+                    outputs_exist(EbinDir, Outputs);
+                _ -> false
+            end
+    end;
+fresh(_G, _Source, _CacheRoot, _EbinDir, _Closure, _CurrentStamp) -> false.
+
+artifact_entries(Source, Outputs, Marker, MarkerMeta) ->
+    [{Source, Target, #{kind => beam}} || Target <- Outputs] ++
+        [{Source, Marker, MarkerMeta}].
 
 graph_record(G, Source, Marker) ->
     case lists:member(Marker, [Target || E <- digraph:in_edges(G, Source),
@@ -81,18 +95,33 @@ graph_record(G, Source, Marker) ->
         false -> error;
         true ->
             case digraph:vertex(G, Marker) of
-                {Marker, {artifact, #{kind := marker, record := Record}}} -> {ok, Record};
+                {Marker, {artifact, Meta}} when is_map(Meta) -> {ok, Meta};
                 _ -> error
             end
     end.
 
-outputs_current(Outputs, SourceStamp) when is_list(Outputs) ->
-    Outputs =/= invalid andalso lists:all(fun(Path) ->
-        case filelib:last_modified(Path) of
-            0 -> false;
-            Modified -> Modified >= SourceStamp
-        end
+normalize_outputs(EbinDir, Outputs) when is_list(Outputs) ->
+    AbsEbin = filename:absname(EbinDir),
+    normalize_outputs(Outputs, AbsEbin, []);
+normalize_outputs(_EbinDir, Other) -> {error, {invalid_outputs, Other}}.
+normalize_outputs([], _Ebin, Acc) -> {ok, lists:usort(lists:reverse(Acc))};
+normalize_outputs([Path | Rest], Ebin, Acc) when is_list(Path) ->
+    Abs = filename:absname(Path),
+    case inside(Abs, Ebin) of
+        true -> normalize_outputs(Rest, Ebin, [Abs | Acc]);
+        false -> {error, {artifact_outside_ebin, Abs}}
+    end;
+normalize_outputs([Other | _], _Ebin, _Acc) -> {error, {invalid_output_path, Other}}.
+
+inside(Path, Root) ->
+    PathParts = filename:split(Path),
+    RootParts = filename:split(Root),
+    length(PathParts) > length(RootParts) andalso lists:prefix(RootParts, PathParts).
+
+outputs_exist(EbinDir, Outputs) when is_list(Outputs) ->
+    lists:all(fun(Path) ->
+        inside(Path, filename:absname(EbinDir)) andalso filelib:is_regular(Path)
     end, Outputs);
-outputs_current(_, _) -> false.
+outputs_exist(_, _) -> false.
 
 hex(Binary) -> lists:flatten([io_lib:format("~2.16.0b", [B]) || <<B>> <= Binary]).

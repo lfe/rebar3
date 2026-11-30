@@ -128,11 +128,18 @@ needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
 
     CacheRoot = rebar_app_info:out_dir(AppInfo),
     Closures = [{Source, closure_for_app(Source, AppInfo)} || Source <- FoundFiles],
+    PreviousInputs = [{Source, r3lfe_incremental:recorded_inputs(G, Source, CacheRoot)}
+                      || Source <- FoundFiles],
     ok = prepare_manual_dag(G, FoundFiles, AppInfo),
-    NeededFiles = [Source || {Source, Closure} <- Closures,
-                             not r3lfe_incremental:fresh(G, Source, CacheRoot, Closure)],
-    SnapshotOpts = [{r3lfe_snapshot, Source, Closure} ||
+    EbinDir = r3lfe_config:get_out_dir(AppInfo),
+    SnapshotInfo = [{Source, Closure, source_stamp(G, Source)} ||
                     {Source, Closure} <- Closures],
+    NeededFiles = [Source || {Source, Closure, Stamp} <- SnapshotInfo,
+                             not r3lfe_incremental:fresh(
+                                 G, Source, CacheRoot, EbinDir, Closure, Stamp)],
+    SnapshotOpts = [{r3lfe_snapshot, Source, Closure, Stamp,
+                     proplists:get_value(Source, PreviousInputs, [])} ||
+                    {Source, Closure, Stamp} <- SnapshotInfo],
 
     ?DEBUG("Files needing compilation: ~p", [length(NeededFiles)]),
 
@@ -234,32 +241,20 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
     ?DEBUG("Compiling ~s with options: ~p", [Source, FinalOpts]),
 
     %% Compile the file
-    case r3lfe_compile_worker:compile_file_tracked(Source, OutDir, FinalOpts, #{}) of
-        {ok, Outputs, Warnings} ->
-            Closure = closure_for(Source, AppInfo, Opts),
-            case Closure of
-                #{status := complete, snapshot := Snapshot} ->
-                    CacheRoot = case AppInfo of
-                        undefined -> filename:dirname(OutDir);
-                        _ -> rebar_app_info:out_dir(AppInfo)
-                    end,
-                    case r3lfe_incremental:track_success(Source, CacheRoot, Snapshot, Outputs) of
-                        {ok, Tracked} ->
-                            %% Retained only for legacy API compatibility; freshness
-                            %% is derived from the native graph and input snapshots.
-                            r3lfe_compile_opts:save_opts_hash(Source, BaseLfeOpts),
-                            case Warnings of
-                                [] -> {ok, Tracked, []};
-                                _ -> {ok, Tracked, format_diagnostics(Warnings)}
-                            end;
-                        {error, Reason} ->
-                            {error, [{Source, [{0, ?MODULE, Reason}]}], []}
-                    end;
-                #{status := conservative} ->
-                    {ok, Tracked} = r3lfe_incremental:track_conservative(Source, Outputs),
-                    {ok, Tracked, format_diagnostics(Warnings)};
-                _ -> {error, [{Source, [{0, ?MODULE, unresolved_include}]}], []}
-            end;
+    {Closure, SuccessStamp} = closure_for(Source, AppInfo, Opts),
+    CacheRoot = case AppInfo of
+        undefined -> filename:dirname(OutDir);
+        _ -> rebar_app_info:out_dir(AppInfo)
+    end,
+    TrackOpts = #{closure => Closure, cache_root => CacheRoot,
+                  success_stamp => SuccessStamp,
+                  last_successful_inputs => previous_inputs(Source, AppInfo, Opts)},
+    case r3lfe_compile_worker:compile_file_tracked(Source, OutDir, FinalOpts, TrackOpts) of
+        {tracked, Tracked, Warnings} ->
+            r3lfe_compile_opts:save_opts_hash(Source, BaseLfeOpts),
+            {ok, Tracked, format_diagnostics(Warnings)};
+        {ok, _Outputs, _Warnings} ->
+            {error, [{Source, [{0, ?MODULE, missing_tracking_metadata}]}], []};
         {error, Errors, Warnings} ->
             %% Format both errors and warnings
             ErrorStrs = format_diagnostics(Errors),
@@ -269,31 +264,42 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
 
 closure_for(Source, undefined, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, Closure} -> Closure;
+        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs} -> {Closure, Stamp};
         false ->
             AppDir = filename:dirname(filename:dirname(filename:absname(Source))),
-            r3lfe_dependency_scanner:scan_closure(Source, AppDir,
-                [filename:join(AppDir, "include"), AppDir, filename:dirname(AppDir)], #{cache => false})
+            Closure = r3lfe_dependency_scanner:scan_closure(Source, AppDir,
+                [filename:join(AppDir, "include"), AppDir, filename:dirname(AppDir)], #{cache => false}),
+            {Closure, snapshot_stamp(maps:get(snapshot, Closure))}
     end;
 closure_for(Source, AppInfo, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, Closure} -> Closure;
-        false -> r3lfe_dependency_scanner:scan_closure(Source,
-            rebar_app_info:dir(AppInfo), compiler_include_dirs(AppInfo), #{cache => false})
+        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs} -> {Closure, Stamp};
+        false ->
+            Closure = closure_for_app(Source, AppInfo),
+            {Closure, snapshot_stamp(maps:get(snapshot, Closure))}
     end.
 
+previous_inputs(Source, _AppInfo, Opts) ->
+    case lists:keyfind(Source, 2, Opts) of
+        {r3lfe_snapshot, Source, _Closure, _Stamp, Inputs} -> Inputs;
+        false -> []
+    end.
+
+-spec closure_for_app(file:filename(), rebar_app_info:t()) -> map().
 closure_for_app(Source, AppInfo) ->
     closure_for_app(Source, AppInfo, compiler_include_dirs(AppInfo)).
+-spec closure_for_app(file:filename(), rebar_app_info:t(), [file:filename()]) -> map().
 closure_for_app(Source, AppInfo, IncludeDirs) ->
     r3lfe_dependency_scanner:scan_closure(Source,
         rebar_app_info:dir(AppInfo), IncludeDirs, #{cache => false}).
 
+-spec prepare_manual_dag(rebar_digraph:t(), [file:filename()], rebar_app_info:t()) -> ok.
 prepare_manual_dag(G, Sources, AppInfo) ->
     prepare_manual_dag(G, Sources, AppInfo, compiler_include_dirs(AppInfo)).
+-spec prepare_manual_dag(rebar_digraph:t(), [file:filename()], rebar_app_info:t(),
+                        [file:filename()]) -> ok.
 prepare_manual_dag(G, Sources, AppInfo, IncludeDirs) ->
     [reset_source_label(G, Source) || Source <- Sources],
-    digraph:add_vertex(G, '$r3_dirty_bit', true),
-    AppDir = rebar_app_info:dir(AppInfo),
     Ctx = context(AppInfo),
     InDirs = maps:get(src_dirs, Ctx) ++ maps:get(include_dirs, Ctx),
     DepOpts = #{app_info => AppInfo, include_dirs => IncludeDirs},
@@ -322,13 +328,22 @@ refresh_lfe_headers(G, Sources) ->
         case {filename:extension(Path), sets:is_element(filename:absname(Path), SourceSet),
               digraph:vertex(G, Path), filelib:last_modified(Path)} of
             {?LFE_SRC_EXTENSION, false, {Path, Old}, 0} when Old =/= 0 ->
-                digraph:add_vertex(G, Path, 0), digraph:add_vertex(G, '$r3_dirty_bit', true);
+                digraph:add_vertex(G, Path, 0);
             {?LFE_SRC_EXTENSION, false, {Path, Old}, Modified} when Modified =/= 0, Old =/= Modified ->
-                digraph:add_vertex(G, Path, Modified), digraph:add_vertex(G, '$r3_dirty_bit', true);
+                digraph:add_vertex(G, Path, Modified);
             _ -> ok
         end
     end, digraph:vertices(G)),
     ok.
+
+source_stamp(G, Source) ->
+    case digraph:vertex(G, Source) of
+        {Source, Stamp} -> Stamp;
+        false -> 0
+    end.
+
+snapshot_stamp([]) -> 0;
+snapshot_stamp([{_Path, Stamp} | Rest]) -> lists:foldl(fun({_P, Next}, Max) -> max(Next, Max) end, Stamp, Rest).
 
 %% @doc Clean compiled files
 %% NOTE: Files parameter contains SOURCE files (.lfe), but we need to delete
@@ -336,26 +351,16 @@ refresh_lfe_headers(G, Sources) ->
 -spec clean([file:filename()], rebar_app_info:t()) -> ok.
 clean(Files, AppInfo) ->
     OutDir = r3lfe_config:get_out_dir(AppInfo),
-    CacheRoot = rebar_app_info:out_dir(AppInfo),
     lists:foreach(
         fun(SourceFile) ->
             %% Convert source file to corresponding beam file
             BaseName = filename:basename(SourceFile, ?LFE_SRC_EXTENSION),
             BeamFile = filename:join(OutDir, BaseName ++ ?BEAM_EXTENSION),
 
-            case r3lfe_incremental:clean_source(SourceFile, CacheRoot) of
-                {ok, Outputs} ->
-                    ?DEBUG("Deleted tracked outputs for ~s: ~p", [SourceFile, Outputs]),
-                    ok;
-                not_found ->
-                    case file:delete(BeamFile) of
-                        ok -> ?DEBUG("Deleted: ~s", [BeamFile]), ok;
-                        {error, enoent} -> ok;
-                        {error, Reason} -> ?WARN("Failed to delete ~s: ~p", [BeamFile, Reason])
-                    end;
-                {error, Reason} ->
-                    ?WARN("Could not trust completion record for ~s: ~p", [SourceFile, Reason]),
-                    ok
+            case file:delete(BeamFile) of
+                ok -> ?DEBUG("Deleted: ~s", [BeamFile]), ok;
+                {error, enoent} -> ok;
+                {error, Reason} -> ?WARN("Failed to delete ~s: ~p", [BeamFile, Reason])
             end
         end,
         Files
@@ -414,21 +419,10 @@ needs_compilation(G, Source, OutMappings) ->
             %% Target doesn't exist, must compile
             ?DEBUG("~s needs compilation: target does not exist", [Source]),
             true;
-        TargetTime ->
-            %% Check if source is newer
-            SourceTime = filelib:last_modified(Source),
-
-            if
-                SourceTime > TargetTime ->
-                    ?DEBUG("~s needs compilation: source is newer", [Source]),
-                    true;
-                true ->
-                    %% Check if any dependencies are newer
-                    check_dependencies_newer(G, Source, TargetTime)
-            end
+        TargetTime -> check_dependencies_newer(G, Source, TargetTime)
     end.
 
-%% @doc Check if any dependencies are newer than the target
+%% @doc Compare the native propagated source stamp with the target stamp.
 -spec check_dependencies_newer(
     rebar_digraph:t(),
     file:filename(),
@@ -440,36 +434,9 @@ check_dependencies_newer(G, Source, TargetTime) ->
     %% and edges representing dependencies
 
     case digraph:vertex(G, Source) of
-        false ->
-            %% Source not in graph (shouldn't happen)
-            ?WARN("Source ~s not found in dependency graph", [Source]),
-            false;
-        {Source, _Label} ->
-            %% Get outgoing edges (dependencies)
-            OutEdges = digraph:out_edges(G, Source),
-
-            %% Check each dependency
-            lists:any(
-                fun(Edge) ->
-                    {_Edge, _From, Dependency, _EdgeLabel} = digraph:edge(G, Edge),
-
-                    case filelib:last_modified(Dependency) of
-                        0 ->
-                            %% Dependency doesn't exist - trigger compilation
-                            %% so we get proper error message
-                            ?DEBUG("~s needs compilation: dependency ~s not found",
-                                   [Source, Dependency]),
-                            true;
-                        DepTime when DepTime > TargetTime ->
-                            ?DEBUG("~s needs compilation: dependency ~s is newer",
-                                   [Source, Dependency]),
-                            true;
-                        _ ->
-                            false
-                    end
-                end,
-                OutEdges
-            )
+        false -> true;
+        {Source, PropagatedStamp} ->
+            is_tuple(PropagatedStamp) andalso PropagatedStamp > TargetTime
     end.
 
 %% @doc Convert source file path to target (beam) file path

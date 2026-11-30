@@ -254,9 +254,15 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
         SourceFiles = [File || {File, _SrcDir} <- OrderedFiles],
         Closures = [{File, r3lfe_compiler_mod:closure_for_app(File, AppInfo, ScanIncludeDirs)}
                     || File <- SourceFiles],
+        PreviousInputs = [{File, r3lfe_incremental:recorded_inputs(G, File, CacheRoot)}
+                          || File <- SourceFiles],
         ok = r3lfe_compiler_mod:prepare_manual_dag(G, SourceFiles, AppInfo, ScanIncludeDirs),
-        Needed = [File || {File, Closure} <- Closures,
-                           not r3lfe_incremental:fresh(G, File, CacheRoot, Closure)],
+        SnapshotInfo = [{File, Closure, source_stamp(G, File),
+                         proplists:get_value(File, PreviousInputs, [])}
+                        || {File, Closure} <- Closures],
+        Needed = [File || {File, Closure, Stamp, _PreviousInputs} <- SnapshotInfo,
+                           not r3lfe_incremental:fresh(
+                               G, File, CacheRoot, OutDir, Closure, Stamp)],
         Selected = [Pair || Pair = {File, _} <- OrderedFiles, lists:member(File, Needed)],
         {FirstSelected, RestSelected} = lists:partition(
             fun(Pair) -> lists:member(Pair, First) end,
@@ -269,21 +275,16 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
 
         {_FinalProgress, Results} = lists:foldl(
             fun({File, _SrcDir}, {Prog, Acc}) ->
-                {_, Closure} = lists:keyfind(File, 1, Closures),
-                Result0 = r3lfe_compile_worker:compile_file_tracked(File, OutDir, FinalOpts, #{}),
+                {_, Closure, Stamp, LastSuccessfulInputs} = lists:keyfind(File, 1, SnapshotInfo),
+                TrackOpts = #{closure => Closure, cache_root => CacheRoot,
+                              success_stamp => Stamp,
+                              last_successful_inputs => LastSuccessfulInputs},
+                Result0 = r3lfe_compile_worker:compile_file_tracked(
+                    File, OutDir, FinalOpts, TrackOpts),
                 Result = case Result0 of
-                    {ok, Outputs, Warnings} ->
-                        TrackResult = case Closure of
-                            #{status := complete, snapshot := Snapshot} ->
-                                r3lfe_incremental:track_success(File, CacheRoot, Snapshot, Outputs);
-                            _ -> r3lfe_incremental:track_conservative(File, Outputs)
-                        end,
-                        case TrackResult of
-                            {ok, Tracked} ->
-                                [rebar_compiler_dag:store_artifact(G, S, T, M) || {S, T, M} <- Tracked],
-                                case Warnings of [] -> ok; _ -> {ok, Warnings} end;
-                            {error, Why} -> {error, [{File, [{0, ?MODULE, Why}]}], []}
-                        end;
+                    {tracked, Tracked, Warnings} ->
+                        [rebar_compiler_dag:store_artifact(G, S, T, M) || {S, T, M} <- Tracked],
+                        case Warnings of [] -> ok; _ -> {ok, Warnings} end;
                     Error -> Error
                 end,
                 NewProg = r3lfe_progress:report_file(Prog),
@@ -305,6 +306,12 @@ compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
         end
     after
         rebar_compiler_dag:terminate(G)
+    end.
+
+source_stamp(G, Source) ->
+    case digraph:vertex(G, Source) of
+        {Source, Stamp} -> Stamp;
+        false -> 0
     end.
 
 %% @doc Get include directories from all dependencies

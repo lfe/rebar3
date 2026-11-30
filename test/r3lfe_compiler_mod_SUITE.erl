@@ -202,7 +202,7 @@ needs_compilation_source_newer(Config) ->
     timer:sleep(1100),
     test_utils:write_file(Source, "(defmodule test)\n%% modified\n"),
 
-    digraph:add_vertex(G, Source),
+    digraph:add_vertex(G, Source, {{2035, 1, 1}, {0, 0, 0}}),
     OutMappings = [{".beam", TestDir}],
 
     %% Should need compilation (source is newer)
@@ -225,7 +225,7 @@ needs_compilation_target_newer(Config) ->
     timer:sleep(1100),
     test_utils:write_file(Target, "fake beam"),
 
-    digraph:add_vertex(G, Source),
+    digraph:add_vertex(G, Source, {{2000, 1, 1}, {0, 0, 0}}),
     OutMappings = [{".beam", TestDir}],
 
     %% Should not need compilation (target is newer)
@@ -503,7 +503,7 @@ check_dependencies_newer_dependency_missing(Config) ->
     MissingDep = filename:join(TestDir, "missing.lfe"),
 
     G = digraph:new([acyclic]),
-    digraph:add_vertex(G, SourceFile),
+    digraph:add_vertex(G, SourceFile, {{2035, 1, 1}, {0, 0, 0}}),
     digraph:add_vertex(G, MissingDep),
     digraph:add_edge(G, SourceFile, MissingDep),
 
@@ -514,7 +514,7 @@ check_dependencies_newer_dependency_missing(Config) ->
 
     TargetTime = filelib:last_modified(TargetFile),
 
-    %% Should need compilation due to missing dependency
+    %% A propagated native source label newer than the target is dirty.
     NeedsCompile = r3lfe_compiler_mod:check_dependencies_newer(G, SourceFile, TargetTime),
 
     ?assert(NeedsCompile),
@@ -537,16 +537,15 @@ check_dependencies_newer_dependency_modified(Config) ->
 
     TargetTime = filelib:last_modified(TargetFile),
 
-    %% Wait and modify dependency
     timer:sleep(1100),
     test_utils:write_file(DepFile, "(defmodule dep)\n%% modified\n"),
 
     G = digraph:new([acyclic]),
-    digraph:add_vertex(G, SourceFile),
+    digraph:add_vertex(G, SourceFile, {{2035, 1, 1}, {0, 0, 0}}),
     digraph:add_vertex(G, DepFile),
     digraph:add_edge(G, SourceFile, DepFile),
 
-    %% Should need compilation due to newer dependency
+    %% The native propagated label represents the changed dependency.
     NeedsCompile = r3lfe_compiler_mod:check_dependencies_newer(G, SourceFile, TargetTime),
 
     ?assert(NeedsCompile),
@@ -564,19 +563,36 @@ completion_record_tracks_transitive_inputs_and_outputs(Config) ->
     test_utils:write_file(Leaf, "(defrecord leaf value)\n"),
     ok = filelib:ensure_dir(Beam),
     test_utils:write_file(Beam, <<"beam">>),
+    Future = {{2035, 1, 1}, {0, 0, 0}},
+    ok = file:write_file_info(Source, #file_info{mtime = Future}),
+    ok = file:write_file_info(Leaf, #file_info{mtime = Future}),
     Snapshot = [{Source, filelib:last_modified(Source)}, {Leaf, filelib:last_modified(Leaf)}],
     Closure = #{status => complete, files => [Source, Leaf], snapshot => Snapshot},
     G = digraph:new([acyclic]),
-    digraph:add_vertex(G, Source, filelib:last_modified(Source)),
-    {ok, Tracked} = r3lfe_incremental:track_success(Source, Root, Snapshot, [Beam]),
+    digraph:add_vertex(G, Source, Future),
+    {ok, Tracked} = r3lfe_incremental:track_success(
+        Source, Root, OutDir, Snapshot, [Beam], Future, []),
     [rebar_compiler_dag:store_artifact(G, S, T, M) || {S, T, M} <- Tracked],
-    ?assert(r3lfe_incremental:fresh(G, Source, Root, Closure)),
-    Future = {{2035, 1, 1}, {0, 0, 0}},
-    ok = file:write_file_info(Leaf, #file_info{mtime = Future}),
+    Marker = r3lfe_incremental:marker_path(Root, Source),
+    {ok, <<>>} = file:read_file(Marker),
+    %% The output predates the controlled input stamp, yet that exact successful
+    %% graph stamp plus stable inputs is fresh; outputs are checked for existence.
+    ?assert(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future)),
+    ?assertNot(r3lfe_incremental:fresh(
+        G, Source, Root, OutDir, Closure, {{2035, 1, 2}, {0, 0, 0}})),
+    Later = {{2036, 1, 1}, {0, 0, 0}},
+    ok = file:write_file_info(Leaf, #file_info{mtime = Later}),
     Changed = Closure#{snapshot := [{Source, filelib:last_modified(Source)},
                                     {Leaf, filelib:last_modified(Leaf)}]},
-    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, Changed)),
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Changed, Future)),
     ok = file:delete(Beam),
-    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, Closure)),
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future)),
+    test_utils:write_file(Beam, <<"beam">>),
+    {ok, ConservativeTracked} = r3lfe_incremental:track_conservative(
+        Source, Root, OutDir, Snapshot, [Beam], Future, Snapshot),
+    [rebar_compiler_dag:store_artifact(G, S, T, M) ||
+        {S, T, M} <- ConservativeTracked],
+    ?assertEqual(Snapshot, r3lfe_incremental:recorded_inputs(G, Source, Root)),
+    ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future)),
     digraph:delete(G),
     ok.
