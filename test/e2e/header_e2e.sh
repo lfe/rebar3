@@ -452,6 +452,8 @@ EXTRA
 exercise_syntax() {
     local dir="$1" app="$2" module="$3" main
     main="$dir/src/main.lfe"
+    # Isolate include-lib's path-first search to the configured include root.
+    rm "$dir/src/root.lfe"
     mkdir -p "$dir/include"
     cat > "$dir/include/inert.lfe" <<'INERT'
 (defmacro should-not-load () 999)
