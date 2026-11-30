@@ -141,7 +141,7 @@ resolve_profile_collisions(_Value, _Kind, _Opts, _Default, _Profiles, LfeOpts)
     LfeOpts;
 resolve_profile_collisions(Value, Kind, Opts, Default, Profiles, LfeOpts) ->
     Replayed = apply_native_profiles(
-        Kind, Value, Opts, Default, Profiles, false
+        Kind, Value, Opts, Default, Profiles
     ),
     ReplayedLfe = rebar_opts:get(Replayed, lfe_opts, []),
     case ReplayedLfe =:= LfeOpts of
@@ -153,19 +153,19 @@ resolve_profile_collisions(Value, Kind, Opts, Default, Profiles, LfeOpts) ->
             ProjectedOpts = project_lfe_layers(Opts),
             ProjectedDefault = project_lfe_layers(Default),
             Shadow = apply_native_profiles(
-                Kind, Value, ProjectedOpts, ProjectedDefault, Profiles, true
+                Kind, Value, ProjectedOpts, ProjectedDefault, Profiles
             ),
             ShadowErlOpts = rebar_opts:get(Shadow, erl_opts, []),
             filter_shadow_winners(LfeOpts, merge_opts([], ShadowErlOpts))
     end.
 
-apply_native_profiles(app, Value, Opts, Default, Profiles, _ResetProfiles) ->
+apply_native_profiles(app, Value, Opts, Default, Profiles) ->
     AppInfo0 = rebar_app_info:opts(Value, Opts),
     AppInfo1 = rebar_app_info:default(AppInfo0, Default),
     AppInfo2 = rebar_app_info:profiles(AppInfo1, [default]),
     Applied = rebar_app_info:apply_profiles(AppInfo2, Profiles),
     rebar_app_info:opts(Applied);
-apply_native_profiles(state, Value, Opts, Default, Profiles, _ResetProfiles) ->
+apply_native_profiles(state, Value, Opts, Default, Profiles) ->
     State0 = rebar_state:opts(Value, Opts),
     State1 = rebar_state:default(State0, Default),
     State2 = rebar_state:current_profiles(State1, [default]),
@@ -179,27 +179,17 @@ project_lfe_layers(Opts) ->
         {Profile, project_profile_bag(Bag)}
         || {Profile, Bag} <- rebar_opts:get(Opts, profiles, [])
     ],
-    BaseLfe = rebar_opts:get(Opts, lfe_opts, undefined),
-    BaseErl = rebar_opts:get(Opts, erl_opts, []),
-    ProjectedBase = case BaseLfe of
-        undefined -> BaseErl;
-        _ -> BaseLfe ++ BaseErl
-    end,
+    BaseLfe = rebar_opts:get(Opts, lfe_opts, []),
     rebar_opts:set(
-        rebar_opts:set(Opts, erl_opts, ProjectedBase),
+        rebar_opts:set(Opts, erl_opts, BaseLfe),
         profiles,
         ProjectedProfiles
     ).
 
 project_profile_bag(Bag) ->
     ProfileOpts = dict:from_list(Bag),
-    Lfe = rebar_opts:get(ProfileOpts, lfe_opts, undefined),
-    Erl = rebar_opts:get(ProfileOpts, erl_opts, []),
-    Projected = case Lfe of
-        undefined -> Erl;
-        _ -> Lfe ++ Erl
-    end,
-    dict:to_list(rebar_opts:set(ProfileOpts, erl_opts, Projected)).
+    Lfe = rebar_opts:get(ProfileOpts, lfe_opts, []),
+    dict:to_list(rebar_opts:set(ProfileOpts, erl_opts, Lfe)).
 
 filter_shadow_winners(LfeOpts, ShadowOpts) ->
     Winners = [Opt || Opt <- ShadowOpts, is_known_winner_option(Opt)],
@@ -250,7 +240,6 @@ option_group(debug_info) -> debug_info;
 option_group(no_debug_info) -> debug_info;
 option_group('debug-info') -> debug_info;
 option_group({debug_info, _}) -> debug_info;
-option_group({debug_info_key, _}) -> debug_info;
 option_group(Opt) ->
     case winner_key(Opt) of
         none -> none;
@@ -265,7 +254,6 @@ winner_key(debug_info) -> debug_info;
 winner_key(no_debug_info) -> debug_info;
 winner_key('debug-info') -> debug_info;
 winner_key({debug_info, _}) -> debug_info;
-winner_key({debug_info_key, _}) -> debug_info;
 winner_key(_) -> none.
 
 canonical_option('debug-info') -> debug_info;

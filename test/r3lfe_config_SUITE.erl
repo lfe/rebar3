@@ -27,6 +27,7 @@
     get_lfe_opts_from_state/1,
     get_lfe_opts_native_profile_collisions/1,
     get_lfe_opts_post_profile_setter/1,
+    get_lfe_opts_erl_setter_after_profile/1,
     get_lfe_opts_direct_include_paths/1,
     get_lfe_opts_state_profile_collision/1,
     get_lfe_opts_uses_supplied_opts/1,
@@ -65,6 +66,7 @@ all() ->
         get_lfe_opts_from_state,
         get_lfe_opts_native_profile_collisions,
         get_lfe_opts_post_profile_setter,
+        get_lfe_opts_erl_setter_after_profile,
         get_lfe_opts_direct_include_paths,
         get_lfe_opts_state_profile_collision,
         get_lfe_opts_uses_supplied_opts,
@@ -379,6 +381,48 @@ get_lfe_opts_post_profile_setter(Config) ->
     ?assert(lists:member({d, mode, manual}, Effective)),
     ok.
 
+get_lfe_opts_erl_setter_after_profile(Config) ->
+    TestDir = ?config(test_dir, Config),
+    ConfigTerms = [
+        {lfe_opts, [no_debug_info, {d, mode, lfe_base}]},
+        {erl_opts, [debug_info, {d, mode, erl_base}]},
+        {profiles, [{custom, []}]}
+    ],
+    {ok, AppInfo0} = rebar_app_info:new(profile_app, "0.1.0", TestDir),
+    AppInfo1 = rebar_app_info:update_opts(AppInfo0, dict:new(), ConfigTerms),
+    AppInfo2 = rebar_app_info:apply_profiles(AppInfo1, [default, custom]),
+    BeforeClear = r3lfe_config:get_lfe_opts(AppInfo2),
+    ?assert(lists:member(debug_info, BeforeClear)),
+    ?assertNot(lists:member(no_debug_info, BeforeClear)),
+    ?assert(lists:member({d, mode, erl_base}, BeforeClear)),
+    AppOpts0 = rebar_app_info:opts(AppInfo2),
+    AppOpts1 = rebar_opts:set(AppOpts0, erl_opts, []),
+    AppInfo3 = rebar_app_info:opts(AppInfo2, AppOpts1),
+    AppEffective = r3lfe_config:get_lfe_opts(AppInfo3),
+    ?assert(lists:member(no_debug_info, AppEffective)),
+    ?assertNot(lists:member(debug_info, AppEffective)),
+    ?assert(lists:member({d, mode, lfe_base}, AppEffective)),
+    ?assertNot(lists:member({d, mode, erl_base}, AppEffective)),
+    ?assertEqual(AppOpts1, rebar_app_info:opts(AppInfo3)),
+
+    State0 = rebar_state:new(ConfigTerms),
+    State1 = rebar_state:dir(State0, TestDir),
+    State2 = rebar_state:apply_profiles(State1, [default, custom]),
+    StateBeforeClear = r3lfe_config:get_lfe_opts(State2),
+    ?assert(lists:member(debug_info, StateBeforeClear)),
+    ?assertNot(lists:member(no_debug_info, StateBeforeClear)),
+    ?assert(lists:member({d, mode, erl_base}, StateBeforeClear)),
+    StateOpts0 = rebar_state:opts(State2),
+    StateOpts1 = rebar_opts:set(StateOpts0, erl_opts, []),
+    State3 = rebar_state:opts(State2, StateOpts1),
+    StateEffective = r3lfe_config:get_lfe_opts(State3),
+    ?assert(lists:member(no_debug_info, StateEffective)),
+    ?assertNot(lists:member(debug_info, StateEffective)),
+    ?assert(lists:member({d, mode, lfe_base}, StateEffective)),
+    ?assertNot(lists:member({d, mode, erl_base}, StateEffective)),
+    ?assertEqual(StateOpts1, rebar_state:opts(State3)),
+    ok.
+
 get_lfe_opts_direct_include_paths(Config) ->
     TestDir = ?config(test_dir, Config),
     {ok, AppInfo0} = rebar_app_info:new(include_app, "0.1.0", TestDir),
@@ -524,6 +568,12 @@ merge_opts_semantics(_Config) ->
         Merged
     ),
     ?assertEqual([debug_info], r3lfe_config:merge_opts([], ['debug-info'])),
+    Key = {debug_info_key, "literal-test-key"},
+    Backend = {debug_info, {test_backend, backend_data}},
+    ?assertEqual([Key, debug_info], r3lfe_config:merge_opts([], [Key, debug_info])),
+    ?assertEqual([debug_info, Key], r3lfe_config:merge_opts([], [debug_info, Key])),
+    ?assertEqual([Key, Backend], r3lfe_config:merge_opts([], [Key, Backend])),
+    ?assertEqual([Backend, Key], r3lfe_config:merge_opts([], [Backend, Key])),
     ok.
 
 normalize_include_dirs_relative(Config) ->

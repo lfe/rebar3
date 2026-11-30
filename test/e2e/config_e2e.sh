@@ -113,23 +113,26 @@ write_project() {
     if [ "$order" = za ]; then first=z; second=a; else first=a; second=z; fi
     if [ "$include_style" = direct ]; then
         cat > "$dir/rebar.config" <<REBAR
-{lfe_opts, [{i, "$first"}, {i, "$second"}, {d, 'MODE', base}, debug_info]}.
+{lfe_opts, [{i, "$first"}, {i, "$second"}, {i, "include"},
+    {d, 'MODE', base}, {d, 'CROSS', lfe_base}, debug_info]}.
 {lfe_include_dirs, []}.
 REBAR
     else
         cat > "$dir/rebar.config" <<REBAR
-{lfe_opts, [{d, 'MODE', base}, debug_info]}.
-{lfe_include_dirs, ["$first", "$second"]}.
+{lfe_opts, [{d, 'MODE', base}, {d, 'CROSS', lfe_base}, debug_info]}.
+{lfe_include_dirs, ["$first", "$second", "include"]}.
 REBAR
     fi
     cat >> "$dir/rebar.config" <<REBAR
 {plugins, [{rebar3_lfe, {git, "$LOCAL_GIT_URL", {ref, "$SOURCE_SHA"}}}]}.
 {deps, [{lfe, "2.2.2"}]}.
 {provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}.
-{erl_opts, [{d, 'FIRST', one}, {d, 'SECOND', two}]}.
+{erl_opts, [{d, 'FIRST', one}, {d, 'SECOND', two}, {d, 'CROSS'}]}.
 {profiles, [
-    {test, [{lfe_opts, [{d, 'MODE', test}, no_debug_info]}]},
-    {custom, [{lfe_opts, [{d, 'MODE', custom}, no_debug_info]}]}
+    {test, [{lfe_opts, [{d, 'MODE', test}, {d, 'CROSS', test_cross}, no_debug_info]}]},
+    {custom, [{lfe_opts, [{d, 'MODE', custom}, {d, 'CROSS', custom_cross}, no_debug_info]}]},
+    {alpha, [{lfe_opts, [{d, 'MODE', alpha}, {d, 'CROSS', alpha_cross}, debug_info]}]},
+    {beta, [{lfe_opts, [{d, 'MODE', beta}, {d, 'CROSS', beta_cross}, no_debug_info]}]}
 ]}.
 REBAR
     cat > "$dir/src/config_e2e.app.src" <<'APPSRC'
@@ -141,20 +144,30 @@ HEADER
     cat > "$dir/a/select.lfe" <<'HEADER'
 (defmacro selected () 102)
 HEADER
+    cat > "$dir/z/unique-z.lfe" <<'HEADER'
+(defmacro unique_z () 11)
+HEADER
+    cat > "$dir/a/unique-a.lfe" <<'HEADER'
+(defmacro unique_a () 22)
+HEADER
     cat > "$dir/src/probe.lfe" <<'LFE'
-(defmodule probe (export (value 0)))
+(defmodule probe (export (value 0) (unique_z_value 0) (unique_a_value 0)))
 (include-file "select.lfe")
+(include-file "unique-z.lfe")
+(include-file "unique-a.lfe")
 (defun value () (selected))
+(defun unique_z_value () (unique_z))
+(defun unique_a_value () (unique_a))
 LFE
 }
-
 write_metadata_reader() {
     cat > "$RUN_ROOT/metadata.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
-main([Beam, ModuleText, ExpectedFlag, ExpectedMode]) ->
+main([Beam, ModuleText, ExpectedFlag, ExpectedMode, CrossShape, ExpectedCrossValue, Extra]) ->
     Module = list_to_atom(ModuleText),
     Flag = list_to_atom(ExpectedFlag),
     Mode = list_to_atom(ExpectedMode),
+    CrossValue = list_to_atom(ExpectedCrossValue),
     {ok, {Module, Chunks}} = beam_lib:chunks(Beam, [debug_info, compile_info]),
     {debug_info_v1, Backend, Opaque} = proplists:get_value(debug_info, Chunks),
     Result = Backend:debug_info(erlang_v1, Module, Opaque, []),
@@ -164,42 +177,93 @@ main([Beam, ModuleText, ExpectedFlag, ExpectedMode]) ->
     [{d, 'FIRST', one}] = [Opt || Opt = {d, 'FIRST', _} <- Options],
     [{d, 'SECOND', two}] = [Opt || Opt = {d, 'SECOND', _} <- Options],
     [{d, 'MODE', Mode}] = [Opt || Opt = {d, 'MODE', _} <- Options],
+    CrossOpts = [Opt || Opt <- Options, is_cross(Opt)],
+    case CrossShape of
+        "bare" -> [{d, 'CROSS'}] = CrossOpts;
+        "valued" -> [{d, 'CROSS', CrossValue}] = CrossOpts
+    end,
+    case Extra of
+        "none" -> ok;
+        "script" -> [{d, 'SCRIPT', from_script}] = [Opt || Opt = {d, 'SCRIPT', _} <- Options]
+    end,
     case Flag of
         debug_info -> {ok, Forms} = Result, true = Forms =/= [];
         no_debug_info -> {error, missing} = Result
     end,
-    io:format("module=~p flag=~p mode=~p backend=~p abstract=~p options=~tp~n",
-        [Module, Flag, Mode, Backend, element(1, Result), Options]).
+    io:format("module=~p flag=~p mode=~p cross_shape=~s cross_value=~p backend=~p abstract=~p options=~tp~n",
+        [Module, Flag, Mode, CrossShape, CrossValue, Backend, element(1, Result), Options]).
+is_cross({d, 'CROSS'}) -> true;
+is_cross({d, 'CROSS', _}) -> true;
+is_cross(_) -> false.
 ESCRIPT
     chmod +x "$RUN_ROOT/metadata.escript"
 }
-
 write_runtime_reader() {
     cat > "$RUN_ROOT/runtime.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
-main([ProofPath, CandidateEbin, Checkout]) ->
+main([ProofPath, CandidateEbin, Checkout, RunRoot, SourceSha]) ->
     {ok, Binary} = file:read_file(ProofPath),
-    [{r3lfe_config, LoadedPath, LoadedMd5}] = binary_to_term(Binary, [safe]),
-    Expected = filename:join(Checkout, "ebin/r3lfe_config.beam"),
-    {ok, {r3lfe_config, ExpectedMd5}} = beam_lib:md5(Expected),
-    {ok, {r3lfe_config, CandidateMd5}} = beam_lib:md5(
-        filename:join(CandidateEbin, "r3lfe_config.beam")),
-    true = filename:absname(LoadedPath) =:= filename:absname(Expected),
-    true = LoadedMd5 =:= ExpectedMd5,
-    true = CandidateMd5 =:= ExpectedMd5,
-    io:format("module=r3lfe_config loaded=~ts checkout=~ts candidate_md5=matched~n",
-        [LoadedPath, Checkout]).
+    Loaded = binary_to_term(Binary, [safe]),
+    verify(rebar3_lfe, Loaded, CandidateEbin, Checkout, RunRoot),
+    verify(r3lfe_prv_compile, Loaded, CandidateEbin, Checkout, RunRoot),
+    verify(r3lfe_config, Loaded, CandidateEbin, Checkout, RunRoot),
+    io:format("source=~ts all_three_modules=matched~n", [SourceSha]).
+verify(Module, Loaded, CandidateEbin, Checkout, RunRoot) ->
+    {Module, LoadedPath, LoadedMd5} = lists:keyfind(Module, 1, Loaded),
+    {ok, {Module, LoadedFileMd5}} = beam_lib:md5(LoadedPath),
+    {ok, {Module, CandidateMd5}} = beam_lib:md5(
+        filename:join(CandidateEbin, atom_to_list(Module) ++ ".beam")),
+    true = (LoadedMd5 =:= LoadedFileMd5),
+    true = (LoadedMd5 =:= CandidateMd5),
+    true = within(LoadedPath, Checkout),
+    true = within(LoadedPath, RunRoot),
+    io:format("module=~p loaded=~ts checkout_source_and_candidate_md5=matched~n",
+              [Module, LoadedPath]).
+within(Path, Parent) ->
+    AbsPath = filename:absname(Path),
+    AbsParent = filename:absname(Parent),
+    lists:prefix(AbsParent ++ "/", AbsPath).
 ESCRIPT
     chmod +x "$RUN_ROOT/runtime.escript"
 }
 
+write_value_reader() {
+    cat > "$RUN_ROOT/value.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([Path, ExpectedText]) ->
+    {ok, Binary} = file:read_file(Path),
+    Expected = list_to_integer(ExpectedText),
+    Expected = binary_to_term(Binary, [safe]),
+    io:format("value_exact=~p~n", [Expected]).
+ESCRIPT
+    chmod +x "$RUN_ROOT/value.escript"
+}
+
+assert_value() {
+    local dir="$1" profile="$2" label="$3" expression="$4" expected="$5"
+    local proof="$dir/$label-value.term" profile_args=() profile_names=()
+    if [ "$profile" != default ]; then
+        read -r -a profile_names <<< "$profile"
+        profile_args=(as "${profile_names[@]}")
+    fi
+    CONFIG_E2E_VALUE="$proof" run_rebar "$dir" "$label-eval" \
+        "${profile_args[@]}" lfe eval \
+        "(: file write_file (: os getenv \"CONFIG_E2E_VALUE\") (: erlang term_to_binary $expression))"
+    [ -f "$proof" ] || { echo "$label missing exact runtime value proof" >&2; return 1; }
+    write_value_reader
+    run_escript "$RUN_ROOT" "$label-value-proof" "$RUN_ROOT/value.escript" "$proof" "$expected"
+}
 assert_candidate_runtime() {
     local dir="$1" label="$2" profile="$3"
     local proof="$dir/$label-runtime-proof.term" profile_args=() gitdir checkout matches=()
-    [ "$profile" = default ] || profile_args=(as "$profile")
+    if [ "$profile" != default ]; then
+        local profile_names=()
+        read -r -a profile_names <<< "$profile"
+        profile_args=(as "${profile_names[@]}")
+    fi
     CONFIG_E2E_PROOF="$proof" run_rebar "$dir" "$label-runtime-attribution" \
         "${profile_args[@]}" lfe eval \
-        '(: file write_file (: os getenv "CONFIG_E2E_PROOF") (: erlang term_to_binary (list (tuple '\''r3lfe_config (: code which '\''r3lfe_config) (: r3lfe_config module_info '\''md5)))))'
+        '(: file write_file (: os getenv "CONFIG_E2E_PROOF") (: erlang term_to_binary (list (tuple '\''rebar3_lfe (: code which '\''rebar3_lfe) (: rebar3_lfe module_info '\''md5)) (tuple '\''r3lfe_prv_compile (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5)) (tuple '\''r3lfe_config (: code which '\''r3lfe_config) (: r3lfe_config module_info '\''md5)))))'
     [ -f "$proof" ] || { echo "missing consumer runtime proof: $proof" >&2; return 1; }
     while IFS= read -r -d '' gitdir; do
         [ "$(basename "$(dirname "$gitdir")")" = rebar3_lfe ] && \
@@ -217,136 +281,199 @@ assert_candidate_runtime() {
     }
     write_runtime_reader
     run_escript "$dir" "$label-runtime-proof-check" "$RUN_ROOT/runtime.escript" \
-        "$proof" "$PLUGIN_EBIN" "$checkout"
+        "$proof" "$PLUGIN_EBIN" "$checkout" "$RUN_ROOT" "$SOURCE_SHA"
+}
+
+find_beam() {
+    local dir="$1" module="$2" matches=()
+    while IFS= read -r -d '' beam; do matches+=("$beam"); done < <(
+        find "$dir/_build" -type f -path "*/lib/config_e2e/ebin/$module.beam" -print0
+    )
+    [ "${#matches[@]}" -eq 1 ] || {
+        echo "expected one $module beam under $dir, found ${#matches[@]}" >&2; return 1;
+    }
+    printf '%s\n' "${matches[0]}"
 }
 
 compile_and_check() {
-    local dir="$1" profile="$2" value="$3" flag="$4" mode="$5" label="$6"
-    local app_profile=default beam_profile=default
-    if [ "$profile" != default ]; then app_profile="$profile"; beam_profile="$profile"; fi
-    if [ "$app_profile" = default ]; then
-        run_rebar "$dir" "$label-compile" compile
-        run_rebar "$dir" "$label-eval" lfe eval '(probe:value)'
-    else
-        run_rebar "$dir" "$label-compile" as "$app_profile" compile
-        run_rebar "$dir" "$label-eval" as "$app_profile" lfe eval '(probe:value)'
+    local dir="$1" profile="$2" value="$3" flag="$4" mode="$5"
+    local cross_shape="$6" cross_value="$7" extra="$8" label="$9"
+    local beam profile_names=() profile_args=()
+    if [ "$profile" != default ]; then
+        read -r -a profile_names <<< "$profile"
+        profile_args=(as "${profile_names[@]}")
     fi
-    grep -Fq "$value" "$LOG" || { cat "$LOG" >&2; echo "$label returned wrong include value" >&2; return 1; }
-    local beam="$dir/_build/$beam_profile/lib/config_e2e/ebin/probe.beam"
-    [ -f "$beam" ] || { echo "$label missing $beam" >&2; return 1; }
+    run_rebar "$dir" "$label-compile" "${profile_args[@]}" compile
+    assert_value "$dir" "$profile" "$label-selected" '(probe:value)' "$value"
+    assert_value "$dir" "$profile" "$label-first-root" '(probe:unique_z_value)' 11
+    assert_value "$dir" "$profile" "$label-second-root" '(probe:unique_a_value)' 22
+    beam="$(find_beam "$dir" probe)"
+    if [ "$profile" != default ]; then
+        for part in "${profile_names[@]}"; do
+            case "$beam" in *"/$part/"*|*"$part"*) ;; *)
+                echo "$label missing native profile output directory component $part: $beam" >&2; return 1;;
+            esac
+        done
+    fi
     write_metadata_reader
     run_escript "$RUN_ROOT" "$label-metadata" "$RUN_ROOT/metadata.escript" \
-        "$beam" probe "$flag" "$mode"
+        "$beam" probe "$flag" "$mode" "$cross_shape" "$cross_value" "$extra"
     assert_candidate_runtime "$dir" "$label" "$profile"
 }
-
 mkdir -p "$RUN_ROOT/consumers"
+
 DEFAULT="$RUN_ROOT/consumers/default"
 write_project "$DEFAULT" za default direct
-compile_and_check "$DEFAULT" default 901 debug_info base default-direct
+compile_and_check "$DEFAULT" default 901 debug_info base bare none none default-direct
 
 REVERSE="$RUN_ROOT/consumers/reverse"
 write_project "$REVERSE" az reverse direct
-compile_and_check "$REVERSE" default 102 debug_info base reverse-direct
+compile_and_check "$REVERSE" default 102 debug_info base bare none none reverse-direct
 
 TEST_PROFILE="$RUN_ROOT/consumers/test-profile"
 write_project "$TEST_PROFILE" za test-profile direct
-compile_and_check "$TEST_PROFILE" test 901 no_debug_info test test-profile
+compile_and_check "$TEST_PROFILE" test 901 no_debug_info test valued test_cross none test-profile
 
 CUSTOM_PROFILE="$RUN_ROOT/consumers/custom-profile"
 write_project "$CUSTOM_PROFILE" za custom-profile include
-compile_and_check "$CUSTOM_PROFILE" custom 901 no_debug_info custom custom-profile
+compile_and_check "$CUSTOM_PROFILE" custom 901 no_debug_info custom valued custom_cross none custom-profile
 
-MIXED="$RUN_ROOT/consumers/mixed"
-write_project "$MIXED" za mixed include
-mkdir -p "$MIXED/src/nested"
-cat > "$MIXED/src/nested/probe.lfe" <<'LFE'
-(defmodule nested.probe (export (value 0)))
-(include-file "select.lfe")
-(defun value () (selected))
-LFE
-# The nested package forces the real manual mixed flat/nested compilation path.
-run_rebar "$MIXED" mixed-compile compile
-run_rebar "$MIXED" mixed-eval lfe eval '(nested.probe:value)'
-grep -Fq 901 "$LOG" || { cat "$LOG" >&2; echo "mixed include order selected the wrong header" >&2; exit 1; }
-[ -f "$MIXED/_build/default/lib/config_e2e/ebin/probe.beam" ]
-[ -f "$MIXED/_build/default/lib/config_e2e/ebin/nested.probe.beam" ]
-write_metadata_reader
-run_escript "$RUN_ROOT" mixed-flat-metadata "$RUN_ROOT/metadata.escript" \
-    "$MIXED/_build/default/lib/config_e2e/ebin/probe.beam" probe debug_info base
-run_escript "$RUN_ROOT" mixed-nested-metadata "$RUN_ROOT/metadata.escript" \
-    "$MIXED/_build/default/lib/config_e2e/ebin/nested.probe.beam" 'nested.probe' debug_info base
-assert_candidate_runtime "$MIXED" mixed default
+MULTI_AB="$RUN_ROOT/consumers/multi-alpha-beta"
+write_project "$MULTI_AB" za multi direct
+compile_and_check "$MULTI_AB" 'alpha beta' 901 no_debug_info beta valued beta_cross none multi-alpha-beta
 
-# A native config script changes the evaluated compiler options; no config
-# file is re-read by the plugin to recreate this value.
+MULTI_BA="$RUN_ROOT/consumers/multi-beta-alpha"
+write_project "$MULTI_BA" za multi direct
+compile_and_check "$MULTI_BA" 'beta alpha' 901 debug_info alpha valued alpha_cross none multi-beta-alpha
+
+# Script changes an evaluated profile bag, including colliding MODE/CROSS and
+# the debug selector, before the host applies the named custom profile.
 SCRIPT="$RUN_ROOT/consumers/script"
 write_project "$SCRIPT" za script direct
 cat > "$SCRIPT/rebar.config.script" <<'SCRIPT_TERM'
-Lfe = proplists:get_value(lfe_opts, CONFIG, []),
-Rest = lists:keydelete(lfe_opts, 1, CONFIG),
-[{lfe_opts, Lfe ++ [{d, 'SCRIPT', from_script}]} | Rest].
+Profiles = proplists:get_value(profiles, CONFIG, []),
+Scripted = [{lfe_opts, [{d, 'MODE', script_profile},
+                        {d, 'CROSS', script_cross},
+                        {d, 'SCRIPT', from_script}, debug_info]}],
+NewProfiles = lists:keystore(custom, 1, Profiles, {custom, Scripted}),
+Rest = lists:keydelete(profiles, 1, CONFIG),
+lists:keystore(profiles, 1, Rest, {profiles, NewProfiles}).
 SCRIPT_TERM
-run_rebar "$SCRIPT" script-compile compile
-[ -f "$SCRIPT/_build/default/lib/config_e2e/ebin/probe.beam" ]
-write_metadata_reader
-run_escript "$RUN_ROOT" script-metadata "$RUN_ROOT/metadata.escript" \
-    "$SCRIPT/_build/default/lib/config_e2e/ebin/probe.beam" probe debug_info base
-grep -Fq "{d,'SCRIPT',from_script}" "$LOG" || {
-    cat "$LOG" >&2; echo "native config script option missing from emitted beam" >&2; exit 1;
-}
-assert_candidate_runtime "$SCRIPT" script default
+compile_and_check "$SCRIPT" custom 901 debug_info script_profile valued script_cross script script-profile
 
-# A native per-app override must survive into the emitted compiler metadata.
+# A real native per-app override supplies the effective option values.
 OVERRIDE="$RUN_ROOT/consumers/override"
 write_project "$OVERRIDE" za override direct
 cat >> "$OVERRIDE/rebar.config" <<'OVERRIDE_TERM'
 {overrides, [{override, config_e2e,
-    [{lfe_opts, [{i, "z"}, {i, "a"}, {d, 'MODE', override}, debug_info}]}]}.
+    [{lfe_opts, [{i, "z"}, {i, "a"}, {i, "include"},
+                {d, 'MODE', override}, {d, 'CROSS', override_cross}, debug_info]}]}]}.
 OVERRIDE_TERM
-run_rebar "$OVERRIDE" override-compile compile
-[ -f "$OVERRIDE/_build/default/lib/config_e2e/ebin/probe.beam" ]
-write_metadata_reader
-run_escript "$RUN_ROOT" override-metadata "$RUN_ROOT/metadata.escript" \
-    "$OVERRIDE/_build/default/lib/config_e2e/ebin/probe.beam" probe debug_info override
-assert_candidate_runtime "$OVERRIDE" override default
+compile_and_check "$OVERRIDE" default 901 debug_info override valued override_cross none native-override
 
-# A real path dependency carries its own native app configuration and relative
-# include root. The root and dependency deliberately contain same-named
-# headers with different values.
-DEPENDENCY="$RUN_ROOT/consumers/dependency"
-write_project "$DEPENDENCY" za dependency direct
-mkdir -p "$DEPENDENCY/deps/config_dep/src" "$DEPENDENCY/deps/config_dep/include"
-cat > "$DEPENDENCY/deps/config_dep/rebar.config" <<'DEP_CONFIG'
-{lfe_opts, [{i, "include"}, {d, 'MODE', dependency}, debug_info]}.
-{erl_opts, [{d, 'FIRST', one}, {d, 'SECOND', two}]}.
+# The mixed nested flow must preserve direct {i,...} and ordered lfe_include_dirs
+# roots. Every root has a private macro that makes both roots necessary.
+MIXED="$RUN_ROOT/consumers/mixed-include"
+write_project "$MIXED" za mixed include
+mkdir -p "$MIXED/src/nested"
+cat > "$MIXED/src/nested/probe.lfe" <<'LFE'
+(defmodule nested.probe (export (value 0) (unique_z_value 0) (unique_a_value 0)))
+(include-file "select.lfe")
+(include-file "unique-z.lfe")
+(include-file "unique-a.lfe")
+(defun value () (selected))
+(defun unique_z_value () (unique_z))
+(defun unique_a_value () (unique_a))
+LFE
+run_rebar "$MIXED" mixed-include-compile compile
+assert_value "$MIXED" default mixed-nested-selected '(nested.probe:value)' 901
+assert_value "$MIXED" default mixed-nested-first '(nested.probe:unique_z_value)' 11
+assert_value "$MIXED" default mixed-nested-second '(nested.probe:unique_a_value)' 22
+NESTED_BEAM="$MIXED/_build/default/lib/config_e2e/ebin/nested.probe.beam"
+[ -f "$NESTED_BEAM" ] || { echo "mixed nested beam missing: $NESTED_BEAM" >&2; exit 1; }
+write_metadata_reader
+run_escript "$RUN_ROOT" mixed-nested-metadata "$RUN_ROOT/metadata.escript" \
+    "$NESTED_BEAM" nested.probe debug_info mixed bare none none
+assert_candidate_runtime "$MIXED" mixed-include default
+
+# A second nested consumer proves the direct i path through the manual mixed
+# flow independently of the lfe_include_dirs variant above.
+MIXED_DIRECT="$RUN_ROOT/consumers/mixed-direct"
+write_project "$MIXED_DIRECT" za mixed-direct direct
+mkdir -p "$MIXED_DIRECT/src/nested"
+cp "$MIXED/src/nested/probe.lfe" "$MIXED_DIRECT/src/nested/probe.lfe"
+run_rebar "$MIXED_DIRECT" mixed-direct-compile compile
+assert_value "$MIXED_DIRECT" default mixed-direct-selected '(nested.probe:value)' 901
+assert_value "$MIXED_DIRECT" default mixed-direct-first '(nested.probe:unique_z_value)' 11
+assert_value "$MIXED_DIRECT" default mixed-direct-second '(nested.probe:unique_a_value)' 22
+assert_candidate_runtime "$MIXED_DIRECT" mixed-direct default
+
+# Construct an immutable, local Git application dependency with its own native
+# rebar.config and relative include directory. All Git metadata stays in RUN_ROOT.
+DEP_SOURCE="$RUN_ROOT/local-dependencies/config_dep-source"
+DEP_BARE="$RUN_ROOT/local-dependencies/config_dep.git"
+mkdir -p "$DEP_SOURCE/src" "$DEP_SOURCE/include" "$DEP_SOURCE/logs"
+cat > "$DEP_SOURCE/rebar.config" <<'DEP_CONFIG'
+{lfe_opts, [{i, "include"}, {d, 'MODE', dependency},
+    {d, 'CROSS', dependency_lfe}, debug_info]}.
+{erl_opts, [{d, 'FIRST', one}, {d, 'SECOND', two}, {d, 'CROSS'}]}.
 DEP_CONFIG
-cat > "$DEPENDENCY/deps/config_dep/src/config_dep.app.src" <<'DEP_APP'
-{application, config_dep, [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
+cat > "$DEP_SOURCE/src/config_dep.app.src" <<'DEP_APP'
+{application, config_dep, [{vsn, "0.1.0"},
+    {applications, [kernel, stdlib, lfe]}, {modules, [dep_probe]}]}.
 DEP_APP
-cat > "$DEPENDENCY/deps/config_dep/include/select.lfe" <<'DEP_HEADER'
+cat > "$DEP_SOURCE/include/select.lfe" <<'DEP_HEADER'
 (defmacro selected () 202)
 DEP_HEADER
-cat > "$DEPENDENCY/deps/config_dep/src/dep_probe.lfe" <<'DEP_LFE'
+cat > "$DEP_SOURCE/src/dep_probe.lfe" <<'DEP_LFE'
 (defmodule dep_probe (export (value 0)))
 (include-file "select.lfe")
 (defun value () (selected))
 DEP_LFE
+git -C "$DEP_SOURCE" init > "$RUN_ROOT/logs/dependency-git-init.log" 2>&1
+git -C "$DEP_SOURCE" config user.name "Codex S01 Candidate"
+git -C "$DEP_SOURCE" config user.email "codex-s01@example.invalid"
+git -C "$DEP_SOURCE" add rebar.config src/config_dep.app.src src/dep_probe.lfe include/select.lfe
+git -C "$DEP_SOURCE" -c user.name="Codex S01 Candidate" -c user.email="codex-s01@example.invalid" \
+    commit -m "Add immutable S01 local dependency fixture" \
+    -m "This native application has its own effective LFE options and relative include root." \
+    -m "Co-authored-by: Codex <noreply@openai.com>" \
+    -m "Co-authored-by: Billo AI <ai-engineering@billo.systems>" \
+    > "$RUN_ROOT/logs/dependency-git-commit.log" 2>&1
+DEP_SHA="$(git -C "$DEP_SOURCE" rev-parse --verify HEAD^{commit})"
+git clone --bare --no-hardlinks "$DEP_SOURCE" "$DEP_BARE" \
+    > "$RUN_ROOT/logs/dependency-git-bare.log" 2>&1
+run_escript "$RUN_ROOT" dependency-file-url "$CONFIG_HELPER" file-url "$DEP_BARE"
+DEP_URL="$(sed -n '/^file:/p' "$LOG" | tail -n 1)"
+[ -n "$DEP_URL" ] || { cat "$LOG" >&2; echo "dependency URL helper returned no URL" >&2; exit 1; }
+[ "$(git --git-dir="$DEP_BARE" rev-parse --verify HEAD^{commit})" = "$DEP_SHA" ]
+
+DEPENDENCY="$RUN_ROOT/consumers/dependency"
+write_project "$DEPENDENCY" za dependency direct
 cat > "$DEPENDENCY/include/select.lfe" <<'ROOT_HEADER'
 (defmacro selected () 901)
 ROOT_HEADER
-cat >> "$DEPENDENCY/rebar.config" <<'ROOT_CONFIG'
-{deps, [{lfe, "2.2.2"}, {config_dep, {path, "deps/config_dep"}}]}.
+cat >> "$DEPENDENCY/rebar.config" <<ROOT_CONFIG
+{deps, [{lfe, "2.2.2"}, {config_dep, {git, "$DEP_URL", {ref, "$DEP_SHA"}}}]}.
 ROOT_CONFIG
-run_rebar "$DEPENDENCY" dependency-local-compile compile
-run_rebar "$DEPENDENCY" dependency-local-eval lfe eval '(dep_probe:value)'
-grep -Fq 202 "$LOG" || { cat "$LOG" >&2; echo "dependency selected the root-relative header" >&2; exit 1; }
+run_rebar "$DEPENDENCY" dependency-native-compile compile
 DEP_BEAM="$DEPENDENCY/_build/default/lib/config_dep/ebin/dep_probe.beam"
-[ -f "$DEP_BEAM" ] || { echo "local dependency beam missing: $DEP_BEAM" >&2; exit 1; }
+[ -f "$DEP_BEAM" ] || { echo "native Git dependency beam missing: $DEP_BEAM" >&2; exit 1; }
+assert_value "$DEPENDENCY" default dependency-root-selected '(probe:value)' 901
+CONFIG_E2E_VALUE="$DEPENDENCY/dep-value.term" run_rebar "$DEPENDENCY" dependency-eval \
+    lfe eval '(: file write_file (: os getenv "CONFIG_E2E_VALUE") (: erlang term_to_binary (dep_probe:value)))'
+write_value_reader
+run_escript "$RUN_ROOT" dependency-value-proof "$RUN_ROOT/value.escript" \
+    "$DEPENDENCY/dep-value.term" 202
 write_metadata_reader
-run_escript "$RUN_ROOT" dependency-local-metadata "$RUN_ROOT/metadata.escript" \
-    "$DEP_BEAM" dep_probe debug_info dependency
-assert_candidate_runtime "$DEPENDENCY" dependency-local default
+run_escript "$RUN_ROOT" dependency-metadata "$RUN_ROOT/metadata.escript" \
+    "$DEP_BEAM" dep_probe debug_info dependency valued dependency_lfe none
+assert_candidate_runtime "$DEPENDENCY" dependency-native default
+
+# Prove the local dependency ref and commit identity from its owned source copy.
+[ "$(git -C "$DEP_SOURCE" rev-parse --verify HEAD^{commit})" = "$DEP_SHA" ]
+[ -z "$(git -C "$DEP_SOURCE" status --porcelain=v1 --untracked-files=all)" ]
+[ "$(git --git-dir="$DEP_BARE" rev-parse --verify HEAD^{commit})" = "$DEP_SHA" ]
 
 while IFS= read -r -d '' link; do
     resolved="$(realpath "$link")"
