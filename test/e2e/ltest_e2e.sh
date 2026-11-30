@@ -79,11 +79,15 @@ assert_has() {
 }
 assert_lacks() {
     local needle="$1"
+    if [[ "$needle" == LTEST_E2E:* ]]; then
+        if grep -Fq -- "$needle" "$MARKERS"; then fail "marker unexpectedly appeared: $needle"; fi
+        return
+    fi
     if strip_ansi | grep -Fq -- "$needle"; then fail "output unexpectedly contains: $needle"; fi
 }
 assert_count() {
     local expected="$1" needle="$2" actual
-    actual="$(strip_ansi | grep -F -c -- "$needle" || true)"
+    actual="$(grep -F -c -- "$needle" "$MARKERS" || true)"
     [ "$actual" -eq "$expected" ] || fail "marker '$needle' appeared $actual times; expected $expected"
 }
 setup_consumer() {
@@ -133,35 +137,35 @@ EOF
 (defmodule e2e_unit_pass (behaviour ltest-unit))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (io:format "LTEST_E2E: unit-pass~n" '())
+  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-pass\n" '(append)))
   (is-equal 2 (+ 1 1)))
 EOF
     cat > "$dir/test/e2e_unit_fail.lfe" <<'EOF'
 (defmodule e2e_unit_fail (behaviour ltest-unit))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (io:format "LTEST_E2E: unit-fail~n" '())
+  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-fail\n" '(append)))
   (is-equal 1 2))
 EOF
     cat > "$dir/test/e2e_unit_skip.lfe" <<'EOF'
 (defmodule e2e_unit_skip (behaviour ltest-unit) (export all))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftestskip marker
-  (io:format "LTEST_E2E: unit-skip-body-must-not-run~n" '())
+  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: unit-skip-body-must-not-run\n" '(append)))
   (is 'true))
 EOF
     cat > "$dir/test/e2e_system.lfe" <<'EOF'
 (defmodule e2e_system (behaviour ltest-system))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (io:format "LTEST_E2E: system~n" '())
+  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: system\n" '(append)))
   (is 'true))
 EOF
     cat > "$dir/test/e2e_integration.lfe" <<'EOF'
 (defmodule e2e_integration (behaviour ltest-integration))
 (include-lib "ltest/include/ltest-macros.lfe")
 (deftest marker
-  (io:format "LTEST_E2E: integration~n" '())
+  (ok (file:write_file (os:getenv "LTEST_E2E_MARKERS") "LTEST_E2E: integration\n" '(append)))
   (is 'true))
 EOF
     printf '%s' "$dir"
@@ -169,6 +173,8 @@ EOF
 
 run_in_consumer() {
     local dir="$1"; shift
+    MARKERS="$dir/markers.log"
+    : > "$MARKERS"
     (
         cd "$dir"
         [ "$(pwd)" = "$dir" ] || fail "consumer cwd guard failed"
@@ -177,6 +183,7 @@ run_in_consumer() {
         export REBAR_GLOBAL_CONFIG_DIR="$E2E_TMP/global" REBAR_CACHE_DIR="$E2E_TMP/cache"
         export ERL_LIBS="$dir/_checkouts"
         export ERL_CRASH_DUMP="$E2E_TMP/erl_crash.dump"
+        export LTEST_E2E_MARKERS="$MARKERS"
         unset ERL_AFLAGS ERL_ZFLAGS
         "$REBAR3" as test lfe ltest "$@" > "$OUT" 2>&1
     )
