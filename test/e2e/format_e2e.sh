@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
 # End-to-end test for `rebar3 lfe format` through the real plugin machinery.
 # Creates a temp consuming project, exercises all CLI modes, then cleans up.
-# Usage: bash test/e2e/format_e2e.sh [--keep-tmp]
+# Invoked by template_e2e.sh, which supplies the owned candidate and launch wrappers.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 REBAR3="${REBAR3:-rebar3}"
 KEEP_TMP="${1:-}"
 
-E2E_TMP="$(mktemp -d)"
+for required in CI_PIN_ESCRIPT_WRAPPER CI_PIN_CONFIG_HELPER CI_PIN_LOCAL_GIT_URL CI_PIN_LOCAL_REF; do
+    if [ -z "${!required:-}" ]; then
+        echo "ERROR: $required must be supplied by template_e2e.sh" >&2
+        exit 2
+    fi
+done
+
+if [ -n "${CI_PIN_E2E_ROOT:-}" ]; then
+    E2E_TMP="$CI_PIN_E2E_ROOT"
+    mkdir -p "$E2E_TMP"
+else
+    E2E_TMP="$(mktemp -d)"
+fi
 
 cleanup() {
     if [ "$KEEP_TMP" = "--keep-tmp" ]; then
@@ -103,28 +114,12 @@ cat > "$E2E_TMP/src/e2efmtapp.app.src" <<'APPSRC'
 ]}.
 APPSRC
 
-# Load the plugin from the local repo via _checkouts (works in rebar3 3.27+
-# where {path,...} plugin loading is not supported).
-# The checkout contains only the compiled ebin so it does not conflict with
-# the consuming project's own src/ when rebar3 discovers apps.
-CHECKOUT="$E2E_TMP/_checkouts/rebar3_lfe"
-mkdir -p "$CHECKOUT/ebin"
-cp -rL "$REPO_ROOT/_build/default/lib/rebar3_lfe/ebin/." "$CHECKOUT/ebin/"
-# lfmt is a runtime dep of the plugin; copy its beams into the same ebin so
-# they land on the code path when rebar3 loads the checkout.
-# In dev lfmt is a _checkouts/ dep; in CI it is a hex dep — handle both.
-if [ -d "$REPO_ROOT/_build/default/checkouts/lfmt/ebin" ]; then
-    cp -rL "$REPO_ROOT/_build/default/checkouts/lfmt/ebin/"*.beam "$CHECKOUT/ebin/"
-elif [ -d "$REPO_ROOT/_build/default/lib/lfmt/ebin" ]; then
-    cp -rL "$REPO_ROOT/_build/default/lib/lfmt/ebin/"*.beam "$CHECKOUT/ebin/"
-else
-    echo "ERROR: cannot find compiled lfmt beams (tried checkouts/ and lib/)" >&2
-    exit 1
-fi
-
 cat > "$E2E_TMP/rebar.config" <<'REBAR'
 {plugins, [rebar3_lfe]}.
+{deps, [{lfe, "~> 2.0"}]}.
 REBAR
+"$CI_PIN_ESCRIPT_WRAPPER" "$CI_PIN_CONFIG_HELPER" rewrite \
+    "$E2E_TMP/rebar.config" "$CI_PIN_LOCAL_GIT_URL" "$CI_PIN_LOCAL_REF"
 
 # Deliberately unformatted: defmodule on one line, defun bodies inline,
 # flat let, no blank lines between top-level forms.

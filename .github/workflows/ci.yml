@@ -81,29 +81,13 @@ jobs:
     needs: test
 
     steps:
-    - uses: actions/checkout@v4
-    - uses: erlef/setup-beam@v1
-      with:
-        otp-version: '27'
-        rebar3-version: '3.27.0'
-    - name: Get Supported 'new' Templates
-      run: make test-new
-    - name: Check New LFE Library Project
-      run: make test-new-lfe-lib
-    - name: Check New LFE Main Project
-      run: make test-new-lfe-main
-    - name: Check New LFE/OTP Application Project
-      run: make test-new-lfe-app
-    - name: Check New LFE escript Project
-      run: make test-new-lfe-escript
-    - name: Check New LFE/OTP Release Project
-      run: make test-new-lfe-release
-    - name: Check versions Command Output
-      run: make test-versions-cmd
-    - name: Check clean Command
-      run: make test-clean-cmd
-    - name: Check format e2e
-      run: make test-format-e2e
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
+          rebar3-version: '3.27.0'
+      - name: Check candidate-pinned templates and commands
+        run: make test-templates
 
   integration:
     name: Integration Tests
