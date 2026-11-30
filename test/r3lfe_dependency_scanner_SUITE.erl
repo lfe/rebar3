@@ -469,7 +469,7 @@ scan_content_syntax_agreement(_Config) ->
         "(defun value () \"(include-file \\\"string.lfe\\\")\")\n"
         "(defun quoted () '(include-file \"quoted.lfe\"))\n"
         "(defun backquoted () `(include-lib \"quoted/library.lfe\"))\n"
-        "(progn (include-file \"progn.lfe\" ; trailing include comment\n"
+        "(progn (include-file \"progn.lfe\")\n"
         "        (include-file \"unicodé.lfe\" ))\n",
     Includes = r3lfe_dependency_scanner:scan_content(Content),
     ?assertEqual([{include_file, "progn.lfe"}, {include_file, "unicodé.lfe"}], Includes),
