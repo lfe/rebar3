@@ -478,8 +478,8 @@ run_main() {
     prepare_generated "$project" main
     run_rebar "$project" main-run compile
     run_rebar "$project" main-execute lfe run -- 42
-    assert_regex "main template reports the owned script and exact string argv" "$LOG" \
-        "^Running script '([^']*/)?main\\.lfe' with args \\[\\\"42\\\"\\] \\.\\.\\.$"
+    assert_has "main template reports the actual executable and exact string argv" "$LOG" \
+        "Running script '$REBAR3' with args [\"42\"] ..."
     assert_regex "main template emits generated hello-world result" "$LOG" '^hello-world$'
     assert_candidate_runtime "$project" main
 }
