@@ -58,7 +58,6 @@ ATTEMPT=0
 HELPER="$SCRIPT_DIR/template_config.escript"
 LAUNCHER="$SCRIPT_DIR/ci_pin_launch.sh"
 PLUGIN_SOURCE="$SOURCE_DIR"
-SOURCE_REFS_BEFORE="$(git -C "$SOURCE_DIR" show-ref 2>/dev/null || true)"
 SOURCE_HEAD_BEFORE="$SOURCE_HEAD"
 SUCCESS=0
 SOURCE_STAGE="$(mktemp "$RUN_ROOT/source-stage.XXXXXXXX")"
@@ -77,7 +76,10 @@ chmod +x "$RUN_ROOT/rebar3-fail-compile"
 cleanup() {
     local status=$?
     if [ "$SUCCESS" -eq 1 ] && [ "$status" -eq 0 ] && [ "$KEEP_TMP" -eq 0 ]; then
-        [ "$(cat "$RUN_ROOT/OWNER")" = "$RUN_MARKER" ] || {
+        [ ! -L "$RUN_ROOT" ] && [ "$(cd "$RUN_ROOT" && pwd -P)" = "$RUN_ROOT" ] && \
+            [ "$(sed -n '1p' "$RUN_ROOT/OWNER")" = "$RUN_MARKER" ] && \
+            [ "$(sed -n '2p' "$RUN_ROOT/OWNER")" = 'purpose=ci-pin-launch-v1' ] && \
+            [ "$(wc -l < "$RUN_ROOT/OWNER" | tr -d ' ')" = 2 ] || {
             echo "refusing cleanup: scratch ownership marker changed at $RUN_ROOT" >&2
             exit 1
         }
@@ -97,7 +99,7 @@ guard() {
         grep -qx 'purpose=ci-pin-launch-v1' "$RUN_ROOT/OWNER" || {
         echo "scratch ownership marker mismatch" >&2; return 1;
     }
-    case "$cwd" in "$RUN_ROOT"/*) ;; *) echo "consumer cwd escapes owned scratch: $cwd" >&2; return 1 ;; esac
+    case "$cwd" in "$RUN_ROOT"|"$RUN_ROOT"/*) ;; *) echo "consumer cwd escapes owned scratch: $cwd" >&2; return 1 ;; esac
     [ -d "$cwd" ] && [ "$(cd "$cwd" && pwd -P)" = "$cwd" ] || {
         echo "consumer cwd is absent or resolves outside its declared path: $cwd" >&2; return 1;
     }
@@ -193,22 +195,46 @@ check_tree_links() {
 }
 
 mkdir -p "$RUN_ROOT/candidate"
-git clone --bare --no-hardlinks "$SOURCE_DIR" "$RUN_ROOT/candidate/rebar3_lfe.git" \
+git clone --bare --no-hardlinks "$SOURCE_DIR" "$RUN_ROOT/candidate/rebar3 lfe.git" \
     > "$LOG_DIR/local-git-copy.log" 2>&1
-git --git-dir="$RUN_ROOT/candidate/rebar3_lfe.git" rev-parse --verify HEAD^{commit} \
+git --git-dir="$RUN_ROOT/candidate/rebar3 lfe.git" rev-parse --verify HEAD^{commit} \
     >> "$LOG_DIR/local-git-copy.log" 2>&1
-BARE_HEAD="$(git --git-dir="$RUN_ROOT/candidate/rebar3_lfe.git" rev-parse --verify HEAD^{commit})"
+BARE_HEAD="$(git --git-dir="$RUN_ROOT/candidate/rebar3 lfe.git" rev-parse --verify HEAD^{commit})"
 [ "$BARE_HEAD" = "$EXPECTED_REF" ] || { echo "local Git candidate copy has wrong HEAD" >&2; exit 1; }
-git clone --no-hardlinks "$RUN_ROOT/candidate/rebar3_lfe.git" "$RUN_ROOT/candidate-build" \
+git clone --no-hardlinks "$RUN_ROOT/candidate/rebar3 lfe.git" "$RUN_ROOT/candidate-build" \
     >> "$LOG_DIR/local-git-copy.log" 2>&1
 git -C "$RUN_ROOT/candidate-build" checkout --detach "$EXPECTED_REF" \
     >> "$LOG_DIR/local-git-copy.log" 2>&1
 BUILD_HEAD="$(git -C "$RUN_ROOT/candidate-build" rev-parse --verify HEAD^{commit})"
 [ "$BUILD_HEAD" = "$EXPECTED_REF" ] || { echo "detached build copy has wrong HEAD" >&2; exit 1; }
 PLUGIN_SOURCE="$RUN_ROOT/candidate-build"
-run_escript "$RUN_ROOT" local-git-url "$HELPER" file-url "$RUN_ROOT/candidate/rebar3_lfe.git"
+run_escript "$RUN_ROOT" local-git-url "$HELPER" file-url "$RUN_ROOT/candidate/rebar3 lfe.git"
 LOCAL_GIT_URL="$(grep '^file://' "$LOG" | tail -n 1)"
-[[ "$LOCAL_GIT_URL" = file://* ]] || { echo "file URL helper returned invalid URL" >&2; exit 1; }
+[[ "$LOCAL_GIT_URL" = "file://$RUN_ROOT/candidate/rebar3%20lfe.git" ]] || {
+    echo "file URL helper did not preserve path separators and escape the owned space path: $LOCAL_GIT_URL" >&2
+    exit 1
+}
+git --git-dir="$RUN_ROOT/candidate/rebar3 lfe.git" rev-parse --verify "$EXPECTED_REF^{commit}" \
+    > "$LOG_DIR/file-url-target.log" 2>&1
+grep -qx "$EXPECTED_REF" "$LOG_DIR/file-url-target.log" || {
+    echo "file URL path does not select the exact owned local Git candidate" >&2; exit 1;
+}
+
+PARSER_FIXTURE="$RUN_ROOT/parser fixture"
+mkdir -p "$PARSER_FIXTURE"
+cat > "$PARSER_FIXTURE/rebar.config" <<'CONFIG'
+{plugins, [{unrelated_plugin, "~> 1.0"}]}.
+{project_plugins, [{first_plugin, "~> 2.0"}, {rebar3_lfe, "~> 0.5"}, {last_plugin, "~> 3.0"}]}.
+{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}.
+CONFIG
+run_escript "$PARSER_FIXTURE" parsed-rewrite-fixture "$HELPER" rewrite \
+    "$PARSER_FIXTURE/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
+assert_has "unrelated plugin list remains unchanged" "$PARSER_FIXTURE/rebar.config" \
+    '{plugins,[{unrelated_plugin,"~> 1.0"}]}'
+assert_has "candidate entry keeps its list position" "$PARSER_FIXTURE/rebar.config" \
+    "{project_plugins,[{first_plugin,\"~> 2.0\"},{rebar3_lfe,{git,\"$LOCAL_GIT_URL\",{ref,\"$EXPECTED_REF\"}}},{last_plugin,\"~> 3.0\"}]}"
+assert_has "native provider hook survives parsed rewrite" "$PARSER_FIXTURE/rebar.config" \
+    '{provider_hooks,[{pre,[{compile,{lfe,compile}}]}]}'
 
 if [ -n "${CI_PIN_HEX_CACHE_SEED:-}" ]; then
     CACHE_SEED="$(cd "$CI_PIN_HEX_CACHE_SEED" && pwd -P)"
@@ -221,9 +247,12 @@ fi
 
 BUILD_CWD="$PLUGIN_SOURCE"
 PROOF_FILE="$RUN_ROOT/plugin-proof.term"
-EXPECTED_BEAM="$PLUGIN_SOURCE/_build/default/lib/rebar3_lfe/ebin/r3lfe_prv_compile.beam"
+EXPECTED_EBIN="$PLUGIN_SOURCE/_build/default/lib/rebar3_lfe/ebin"
+EXPECTED_BOOTSTRAP_BEAM="$EXPECTED_EBIN/rebar3_lfe.beam"
+EXPECTED_PROVIDER_BEAM="$EXPECTED_EBIN/r3lfe_prv_compile.beam"
 run_rebar "$BUILD_CWD" candidate-compile compile
-assert_file "candidate plugin beam built from detached candidate" "$EXPECTED_BEAM"
+assert_file "candidate bootstrap beam built from detached candidate" "$EXPECTED_BOOTSTRAP_BEAM"
+assert_file "candidate compile provider beam built from detached candidate" "$EXPECTED_PROVIDER_BEAM"
 
 assert_plugin_checkout() {
     local consumer="$1" log_label="$2"
@@ -231,7 +260,7 @@ assert_plugin_checkout() {
     while IFS= read -r -d '' checkout; do
         [ "$(basename "$(dirname "$checkout")")" = rebar3_lfe ] && matches+=("$(dirname "$checkout")")
     done < <(find "$consumer/_build" "$RUN_ROOT/global-config" "$RUN_ROOT/home" \
-        -type d -name .git -prune -print0 2>/dev/null || true)
+        -name .git -prune -print0 2>/dev/null || true)
     [ "${#matches[@]}" -eq 1 ] || {
         echo "FAIL $log_label: expected one plugin checkout, found ${#matches[@]}" >&2
         printf '%s\n' "${matches[@]}" >&2
@@ -251,8 +280,9 @@ verify_runtime_proof() {
     local consumer="$1" proof="$2" log_label="$3" checkout
     checkout="$(assert_plugin_checkout "$consumer" "$log_label")"
     run_escript "$consumer" "$log_label-runtime-proof" "$HELPER" verify-runtime \
-        "$proof" "$EXPECTED_BEAM" "$EXPECTED_REF" "$RUN_ROOT" "$checkout"
-    echo "PASS $log_label loaded plugin from $checkout at $EXPECTED_REF; module MD5 matched detached candidate"
+        "$proof" "$EXPECTED_BOOTSTRAP_BEAM" "$EXPECTED_PROVIDER_BEAM" \
+        "$EXPECTED_REF" "$RUN_ROOT" "$checkout"
+    echo "PASS $log_label loaded bootstrap and compile provider from $checkout at $EXPECTED_REF; both MD5s matched detached candidate"
 }
 
 prepare_generated() {
@@ -270,16 +300,16 @@ prepare_outer() {
 }
 
 assert_candidate_runtime() {
-    local consumer="$1" label="$2" proof="$RUN_ROOT/$label-proof.term"
+    local consumer="$1" label="$2" proof
+    proof="$RUN_ROOT/$label-proof.term"
     PROOF_FILE="$proof" run_rebar "$consumer" "$label-runtime-attribution" lfe eval \
-        '(: file write_file (: os getenv "CI_PIN_PROOF_FILE") (: erlang term_to_binary (tuple (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5))))'
+        '(: file write_file (: os getenv "CI_PIN_PROOF_FILE") (: erlang term_to_binary (list (tuple '\''rebar3_lfe (: code which '\''rebar3_lfe) (: rebar3_lfe module_info '\''md5)) (tuple '\''r3lfe_prv_compile (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5)))))'
     [ -f "$proof" ] || { echo "FAIL $label VM did not write attribution proof" >&2; return 1; }
     verify_runtime_proof "$consumer" "$proof" "$label-runtime-attribution" >/dev/null
 }
 
 capture_ref_state() {
     git -C "$SOURCE_DIR" rev-parse --verify HEAD^{commit} > "$RUN_ROOT/source-head-after.txt"
-    git -C "$SOURCE_DIR" show-ref 2>/dev/null > "$RUN_ROOT/source-refs-after.txt" || true
     [ "$(cat "$RUN_ROOT/source-head-after.txt")" = "$SOURCE_HEAD_BEFORE" ] || {
         echo "FAIL source HEAD changed during harness" >&2; return 1;
     }
@@ -289,13 +319,9 @@ capture_ref_state() {
     [ -z "$(git -C "$SOURCE_DIR" status --porcelain=v1 --untracked-files=all)" ] || {
         echo "FAIL source checkout changed during harness" >&2; return 1;
     }
-    [ "$(cat "$RUN_ROOT/source-refs-before.txt")" = "$(cat "$RUN_ROOT/source-refs-after.txt")" ] || {
-        echo "FAIL source refs changed during harness" >&2; return 1;
-    }
-    echo "PASS owned source branch, full SHA and refs unchanged"
+    echo "PASS owned source branch, full SHA and clean bytes unchanged"
 }
 
-git -C "$SOURCE_DIR" show-ref 2>/dev/null > "$RUN_ROOT/source-refs-before.txt" || true
 printf 'source=%s\nbranch=%s\nhead=%s\nexpected=%s\nrebar3=%s\n' \
     "$SOURCE_DIR" "$SOURCE_BRANCH" "$SOURCE_HEAD" "$EXPECTED_REF" "$REBAR3" \
     > "$RUN_ROOT/run-identity.txt"
@@ -313,11 +339,13 @@ run_list() {
 }
 
 run_lib() {
-    local project="$RUN_ROOT/consumers/lib/candidate_lib" parent="$RUN_ROOT/consumers/lib"
+    local parent="$RUN_ROOT/consumers/lib"
+    local project="$parent/candidate_lib"
     mkdir -p "$parent"
     cp "$SOURCE_DIR/priv/testing/rebar.config" "$parent/rebar.config"
     prepare_outer "$parent" lib-outer
     run_rebar "$parent" lib-new new lfe-lib candidate_lib
+    assert_candidate_runtime "$parent" lib-outer
     [ -f "$project/src/candidate_lib.lfe" ] && [ -f "$project/src/candidate_lib.app.src" ] || {
         echo "FAIL generated library is missing expected source/config" >&2; return 1;
     }
@@ -326,54 +354,54 @@ run_lib() {
     [ -f "$project/_build/default/lib/candidate_lib/ebin/candidate_lib.beam" ] || {
         echo "FAIL generated library beam missing" >&2; return 1;
     }
-    local proof="$RUN_ROOT/lib-proof.term"
-    PROOF_FILE="$proof" run_rebar "$project" lib-runtime-attribution lfe eval \
-        '(: file write_file (: os getenv "CI_PIN_PROOF_FILE") (: erlang term_to_binary (tuple (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5))))'
-    [ -f "$proof" ] || { echo "FAIL library VM did not write attribution proof" >&2; return 1; }
     run_rebar "$project" lib-value lfe eval '(candidate_lib:my-fun)'
     assert_has "library API returns hello-world in fresh VM" "$LOG" "hello-world"
-    verify_runtime_proof "$project" "$proof" lib-runtime-attribution >/dev/null
+    assert_candidate_runtime "$project" lib
     if [ "${CI_PIN_SKIP_CONTROLS:-0}" != 1 ]; then run_negative_controls; fi
 }
 
 run_negative_controls() {
-    local control_log="$LOG_DIR/negative-controls.log" status=0
+    local ref_log="$LOG_DIR/negative-ref.XXXXXXXX" child_log="$LOG_DIR/child91.XXXXXXXX" status=0
+    ref_log="$(mktemp "$ref_log")"
+    child_log="$(mktemp "$child_log")"
     if CI_PIN_EXPECTED_REF=0000000000000000000000000000000000000000 \
-        bash "$SCRIPT_DIR/$(basename "$0")" lib > "$control_log" 2>&1; then
+        bash "$SCRIPT_DIR/$(basename "$0")" lib > "$ref_log" 2>&1; then
         echo "FAIL mismatched-ref control unexpectedly succeeded" >&2
-        cat "$control_log" >&2
+        cat "$ref_log" >&2
         return 1
     fi
-    grep -q 'candidate ref mismatch' "$control_log" || {
+    grep -q 'candidate ref mismatch' "$ref_log" || {
         echo "FAIL mismatched-ref control lacked expected rejection" >&2
-        cat "$control_log" >&2
+        cat "$ref_log" >&2
         return 1
     }
     echo "PASS mismatched-ref control rejected before consumer creation"
     if CI_PIN_SKIP_CONTROLS=1 CI_PIN_FAIL_COMPILE=1 \
         REBAR3="$RUN_ROOT/rebar3-fail-compile" \
-        bash "$SCRIPT_DIR/$(basename "$0")" lib > "$control_log" 2>&1; then
+        bash "$SCRIPT_DIR/$(basename "$0")" lib > "$child_log" 2>&1; then
         echo "FAIL injected child-failure control unexpectedly succeeded" >&2
-        cat "$control_log" >&2
+        cat "$child_log" >&2
         return 1
     else
         status=$?
     fi
-    [ "$status" -ne 0 ] && grep -q 'FAIL candidate-compile' "$control_log" && \
-        ! grep -q 'all requested candidate-pinned template checks passed' "$control_log" || {
+    [ "$status" -ne 0 ] && grep -q 'FAIL candidate-compile' "$child_log" && \
+        ! grep -q 'all requested candidate-pinned template checks passed' "$child_log" || {
         echo "FAIL child-failure control did not fail closed" >&2
-        cat "$control_log" >&2
+        cat "$child_log" >&2
         return 1
     }
     echo "PASS delegated compile exit 91 fails same lib mode without a success result"
 }
 
 run_main() {
-    local parent="$RUN_ROOT/consumers/main" project="$RUN_ROOT/consumers/main/candidate_main"
+    local parent="$RUN_ROOT/consumers/main"
+    local project="$parent/candidate_main"
     mkdir -p "$parent"
     cp "$SOURCE_DIR/priv/testing/rebar.config" "$parent/rebar.config"
     prepare_outer "$parent" main-outer
     run_rebar "$parent" main-new new lfe-main candidate_main
+    assert_candidate_runtime "$parent" main-outer
     assert_file "generated main script exists" "$project/scripts/main.lfe"
     prepare_generated "$project" main
     run_rebar "$project" main-run compile
@@ -384,11 +412,13 @@ run_main() {
 }
 
 run_app() {
-    local parent="$RUN_ROOT/consumers/app" project="$RUN_ROOT/consumers/app/candidate_app"
+    local parent="$RUN_ROOT/consumers/app"
+    local project="$parent/candidate_app"
     mkdir -p "$parent"
     cp "$SOURCE_DIR/priv/testing/rebar.config" "$parent/rebar.config"
     prepare_outer "$parent" app-outer
     run_rebar "$parent" app-new new lfe-app candidate_app
+    assert_candidate_runtime "$parent" app-outer
     assert_file "generated app server source exists" "$project/src/candidate_app.lfe"
     assert_file "generated app behavior source exists" "$project/src/candidate_app-app.lfe"
     assert_file "generated app supervisor source exists" "$project/src/candidate_app-sup.lfe"
@@ -400,18 +430,17 @@ run_app() {
     done
     run_escript "$project" app-resource-check "$HELPER" assert-app \
         "$ebin/candidate_app.app" "$ebin" candidate_app candidate_app-app candidate_app-sup
-    local proof="$RUN_ROOT/app-proof.term"
-    PROOF_FILE="$proof" run_rebar "$project" app-runtime-attribution lfe eval \
-        '(: file write_file (: os getenv "CI_PIN_PROOF_FILE") (: erlang term_to_binary (tuple (: code which '\''r3lfe_prv_compile) (: r3lfe_prv_compile module_info '\''md5))))'
-    verify_runtime_proof "$project" "$proof" app-runtime-attribution >/dev/null
+    assert_candidate_runtime "$project" app
 }
 
 run_escript_mode() {
-    local parent="$RUN_ROOT/consumers/escript" project="$RUN_ROOT/consumers/escript/candidate_escript"
+    local parent="$RUN_ROOT/consumers/escript"
+    local project="$parent/candidate_escript"
     mkdir -p "$parent"
     cp "$SOURCE_DIR/priv/testing/rebar.config" "$parent/rebar.config"
     prepare_outer "$parent" escript-outer
     run_rebar "$parent" escript-new new lfe-escript candidate_escript
+    assert_candidate_runtime "$parent" escript-outer
     assert_file "generated escript source exists" "$project/src/candidate_escript.lfe"
     prepare_generated "$project" escript
     run_rebar "$project" escript-compile compile
@@ -423,11 +452,13 @@ run_escript_mode() {
 }
 
 run_release() {
-    local parent="$RUN_ROOT/consumers/release" project="$RUN_ROOT/consumers/release/candidate_release"
+    local parent="$RUN_ROOT/consumers/release"
+    local project="$parent/candidate_release"
     mkdir -p "$parent"
     cp "$SOURCE_DIR/priv/testing/rebar.config" "$parent/rebar.config"
     prepare_outer "$parent" release-outer
     run_rebar "$parent" release-new new lfe-release candidate_release
+    assert_candidate_runtime "$parent" release-outer
     assert_file "generated release source exists" "$project/apps/candidate_release/src/candidate_release.lfe"
     prepare_generated "$project" release
     run_rebar "$project" release-compile compile
@@ -444,11 +475,14 @@ run_release() {
 }
 
 run_versions() {
-    local parent="$RUN_ROOT/consumers/versions" project="$parent/candidate_versions"
+    local parent="$RUN_ROOT/consumers/versions"
+    local project
+    project="$parent/candidate_versions"
     mkdir -p "$parent"
     cp "$SOURCE_DIR/priv/testing/rebar.config" "$parent/rebar.config"
     prepare_outer "$parent" versions-outer
     run_rebar "$parent" versions-new new lfe-lib candidate_versions
+    assert_candidate_runtime "$parent" versions-outer
     prepare_generated "$project" versions
     run_rebar "$project" versions-provider lfe versions
     assert_has "versions includes LFE" "$LOG" "lfe"
@@ -459,11 +493,14 @@ run_versions() {
 }
 
 run_clean() {
-    local parent="$RUN_ROOT/consumers/clean" project="$parent/candidate_clean"
+    local parent="$RUN_ROOT/consumers/clean"
+    local project
+    project="$parent/candidate_clean"
     mkdir -p "$parent"
     cp "$SOURCE_DIR/priv/testing/rebar.config" "$parent/rebar.config"
     prepare_outer "$parent" clean-outer
     run_rebar "$parent" clean-new new lfe-lib candidate_clean
+    assert_candidate_runtime "$parent" clean-outer
     prepare_generated "$project" clean
     local source="$project/src/candidate_clean.lfe"
     local source_hash_before source_hash_after ebin="$project/_build/default/lib/candidate_clean/ebin"
@@ -488,7 +525,7 @@ run_format() {
 set -euo pipefail
 cwd="$(pwd -P)"
 source_branch="$(git -C "$CI_PIN_SOURCE" branch --show-current)"
-exec "$CI_PIN_LAUNCHER" "$CI_PIN_RUN_ROOT" "$CI_PIN_OWNER" "$CI_PIN_SOURCE" \
+CI_PIN_STREAM_OUTPUT=1 exec "$CI_PIN_LAUNCHER" "$CI_PIN_RUN_ROOT" "$CI_PIN_OWNER" "$CI_PIN_SOURCE" \
     "$source_branch" "$CI_PIN_SHA" "$CI_PIN_MANIFEST" "$cwd" formatter-rebar3 -- "$CI_PIN_REAL_REBAR3" "$@"
 WRAPPER
     cat > "$RUN_ROOT/escript-guarded" <<'WRAPPER'

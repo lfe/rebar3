@@ -2,19 +2,21 @@
 %% Parsed rebar.config rewrite used only by template_e2e.sh.
 -mode(compile).
 
-main([rewrite, ConfigPath, GitUrl, Ref]) ->
+main(["rewrite", ConfigPath, GitUrl, Ref]) ->
     rewrite(ConfigPath, GitUrl, Ref);
-main([file-url, Path]) ->
-    io:format("file://~ts~n", [uri_string:quote(Path)]);
-main([verify-runtime, ProofPath, ExpectedBeam, ExpectedRef, RunRoot, Checkout]) ->
-    verify_runtime(ProofPath, ExpectedBeam, ExpectedRef, RunRoot, Checkout);
-main([assert-app, AppPath, Ebin | Modules]) ->
+main(["file-url", Path]) ->
+    io:format("file://~ts~n", [uri_string:quote(Path, "/")]);
+main(["verify-runtime", ProofPath, ExpectedBootstrap, ExpectedProvider,
+      ExpectedRef, RunRoot, Checkout]) ->
+    verify_runtime(ProofPath, ExpectedBootstrap, ExpectedProvider,
+                   ExpectedRef, RunRoot, Checkout);
+main(["assert-app", AppPath, Ebin | Modules]) ->
     assert_app(AppPath, Ebin, Modules);
 main(_) ->
     io:format(standard_error,
               "usage: template_config.escript rewrite CONFIG FILE_URL FULL_SHA\n"
               "       template_config.escript file-url PATH\n"
-              "       template_config.escript verify-runtime PROOF EXPECTED_BEAM FULL_SHA RUN_ROOT CHECKOUT\n"
+              "       template_config.escript verify-runtime PROOF BOOTSTRAP_BEAM PROVIDER_BEAM FULL_SHA RUN_ROOT CHECKOUT\n"
               "       template_config.escript assert-app APP EBin MODULE...~n", []),
     halt(2).
 
@@ -35,21 +37,21 @@ rewrite(ConfigPath, GitUrl, Ref) ->
 
 rewrite_terms([], _GitUrl, _Ref, Count, Acc) -> {Acc, Count};
 rewrite_terms([{Key, Plugins} | Rest], GitUrl, Ref, Count, Acc)
-  when Key =:= plugins; Key =:= project_plugins, is_list(Plugins) ->
-    {Filtered, Removed} = remove_candidate_plugins(Plugins, [] , 0),
+  when (Key =:= plugins orelse Key =:= project_plugins), is_list(Plugins) ->
     Candidate = {rebar3_lfe, {git, GitUrl, {ref, Ref}}},
-    rewrite_terms(Rest, GitUrl, Ref, Count + Removed,
-                  [{Key, [Candidate | Filtered]} | Acc]);
+    {Rewritten, Replaced} = replace_candidate_plugins(Plugins, Candidate, 0, []),
+    rewrite_terms(Rest, GitUrl, Ref, Count + Replaced,
+                  [{Key, Rewritten} | Acc]);
 rewrite_terms([Term | Rest], GitUrl, Ref, Count, Acc) ->
     rewrite_terms(Rest, GitUrl, Ref, Count, [Term | Acc]).
 
-remove_candidate_plugins([], Acc, Count) -> {lists:reverse(Acc), Count};
-remove_candidate_plugins([rebar3_lfe | Rest], Acc, Count) ->
-    remove_candidate_plugins(Rest, Acc, Count + 1);
-remove_candidate_plugins([{rebar3_lfe, _} | Rest], Acc, Count) ->
-    remove_candidate_plugins(Rest, Acc, Count + 1);
-remove_candidate_plugins([Plugin | Rest], Acc, Count) ->
-    remove_candidate_plugins(Rest, [Plugin | Acc], Count).
+replace_candidate_plugins([], _Candidate, Count, Acc) -> {lists:reverse(Acc), Count};
+replace_candidate_plugins([rebar3_lfe | Rest], Candidate, Count, Acc) ->
+    replace_candidate_plugins(Rest, Candidate, Count + 1, [Candidate | Acc]);
+replace_candidate_plugins([{rebar3_lfe, _} | Rest], Candidate, Count, Acc) ->
+    replace_candidate_plugins(Rest, Candidate, Count + 1, [Candidate | Acc]);
+replace_candidate_plugins([Plugin | Rest], Candidate, Count, Acc) ->
+    replace_candidate_plugins(Rest, Candidate, Count, [Plugin | Acc]).
 
 write_terms(ConfigPath, Terms) ->
     TempPath = ConfigPath ++ ".candidate.tmp",
@@ -67,19 +69,27 @@ fail(Message) ->
     io:format(standard_error, "template config error: ~ts~n", [Message]),
     halt(1).
 
-verify_runtime(ProofPath, ExpectedBeam, ExpectedRef, RunRoot, Checkout) ->
+verify_runtime(ProofPath, ExpectedBootstrap, ExpectedProvider,
+               ExpectedRef, RunRoot, Checkout) ->
     {ok, ProofBinary} = file:read_file(ProofPath),
-    {LoadedPath, LoadedMd5} = binary_to_term(ProofBinary, [safe]),
-    ExpectedPrefix = filename:join(Checkout, "_build/default/lib/rebar3_lfe/ebin"),
-    ExpectedPath = filename:join(ExpectedPrefix, "r3lfe_prv_compile.beam"),
-    true = path_within(LoadedPath, ExpectedPrefix),
-    true = filelib:is_regular(LoadedPath),
+    Loaded = binary_to_term(ProofBinary, [safe]),
+    verify_module(rebar3_lfe, Loaded, ExpectedBootstrap, Checkout, RunRoot),
+    verify_module(r3lfe_prv_compile, Loaded, ExpectedProvider, Checkout, RunRoot),
+    io:format("ref=~ts~nbootstrap=matched~ncompile_provider=matched~n",
+              [ExpectedRef]).
+
+verify_module(Module, Loaded, ExpectedBeam, Checkout, RunRoot) ->
+    {Module, LoadedPath, LoadedMd5} = lists:keyfind(Module, 1, Loaded),
+    CheckoutEbin = filename:join(Checkout, "ebin"),
+    ExpectedPath = filename:join(CheckoutEbin, atom_to_list(Module) ++ ".beam"),
+    true = (filename:absname(LoadedPath) =:= filename:absname(ExpectedPath)),
+    true = filelib:is_regular(ExpectedPath),
     true = filelib:is_regular(ExpectedBeam),
-    {ok, {r3lfe_prv_compile, ExpectedMd5}} = beam_lib:md5(ExpectedBeam),
+    {ok, {Module, ExpectedMd5}} = beam_lib:md5(ExpectedBeam),
     true = (LoadedMd5 =:= ExpectedMd5),
     true = path_within(LoadedPath, RunRoot),
-    io:format("loaded_path=~ts~nexpected_path=~ts~nref=~ts~nmd5=matched~n",
-              [LoadedPath, ExpectedPath, ExpectedRef]).
+    io:format("module=~p loaded=~ts expected=~ts md5=matched~n",
+              [Module, LoadedPath, ExpectedPath]).
 
 path_within(Path, Parent) ->
     AbsPath = filename:absname(Path),

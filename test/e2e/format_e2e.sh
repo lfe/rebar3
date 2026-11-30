@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # End-to-end test for `rebar3 lfe format` through the real plugin machinery.
 # Creates a temp consuming project, exercises all CLI modes, then cleans up.
-# Invoked by template_e2e.sh, which supplies the owned candidate and launch wrappers.
+# Run through `make test-format-e2e` or `make test-templates` so the owned
+# candidate and guarded launch wrappers are supplied.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REBAR3="${REBAR3:-rebar3}"
 KEEP_TMP="${1:-}"
 
-for required in CI_PIN_ESCRIPT_WRAPPER CI_PIN_CONFIG_HELPER CI_PIN_LOCAL_GIT_URL CI_PIN_LOCAL_REF; do
+for required in CI_PIN_ESCRIPT_WRAPPER CI_PIN_CONFIG_HELPER CI_PIN_LOCAL_GIT_URL CI_PIN_LOCAL_REF CI_PIN_E2E_ROOT; do
     if [ -z "${!required:-}" ]; then
         echo "ERROR: $required must be supplied by template_e2e.sh" >&2
         exit 2
@@ -228,11 +229,10 @@ assert_diff    "[7b] other1.lfe was still formatted despite broken.lfe"  \
 echo ""
 echo "--- [8] rebar3 lfe clean (standalone app-discovery) ---"
 
-# Remove broken.lfe and relocate remaining .lfe files out of src/.
-# rebar3_lfe hooks into `rebar3 compile` and calls lfe_comp on any .lfe files
-# it finds — but the fixture has no `lfe` dep, so lfe_comp is undefined.
-# We only need the Erlang compiler to produce a .beam, so clear .lfe files
-# from src/ first.  All format assertions are already done by this point.
+# Remove broken.lfe and relocate the LFE formatter fixtures out of src/.
+# The real candidate and its LFE dependency remain configured, but this final
+# app-discovery check needs only an Erlang beam; moving the fixtures prevents
+# the compile hook from compiling formatter inputs again.
 rm -f "$E2E_TMP/src/broken.lfe"
 mv "$E2E_TMP/src/"*.lfe "$E2E_TMP/" 2>/dev/null || true
 
