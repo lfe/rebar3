@@ -16,6 +16,7 @@
     shell_quote_escapes_single_quotes/1,
     shell_quote_handles_no_quotes/1,
     shell_quote_handles_empty_argument/1,
+    shell_quote_preserves_unicode_and_quotes/1,
     get_history_file_default_location/1,
     get_history_file_custom_location/1,
     get_history_file_expands_tilde/1,
@@ -37,6 +38,7 @@ all() ->
         shell_quote_escapes_single_quotes,
         shell_quote_handles_no_quotes,
         shell_quote_handles_empty_argument,
+        shell_quote_preserves_unicode_and_quotes,
         get_history_file_default_location,
         get_history_file_custom_location,
         get_history_file_expands_tilde,
@@ -81,6 +83,12 @@ shell_quote_handles_no_quotes(_Config) ->
 
 shell_quote_handles_empty_argument(_Config) ->
     ?assertEqual("''", r3lfe_rlwrap:shell_quote("")),
+    ok.
+
+shell_quote_preserves_unicode_and_quotes(_Config) ->
+    Input = [38634, 39, 120],
+    Expected = [39, 38634, 39, 92, 39, 39, 120, 39],
+    ?assertEqual(Expected, r3lfe_rlwrap:shell_quote(Input)),
     ok.
 
 get_history_file_default_location(_Config) ->

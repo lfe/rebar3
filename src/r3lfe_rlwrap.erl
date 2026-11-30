@@ -284,7 +284,7 @@ get_completion_files(Opts) ->
 -spec shell_quote(string()) -> string().
 shell_quote(Str) ->
     %% Escape single quotes by replacing ' with '\''
-    Escaped = re:replace(Str, "'", "'\\\\''", [global, {return, list}]),
+    Escaped = re:replace(Str, "'", "'\\\\''", [global, unicode, {return, list}]),
     "'" ++ Escaped ++ "'".
 
 -spec shell_join([string()]) -> string().
