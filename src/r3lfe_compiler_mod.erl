@@ -436,8 +436,23 @@ check_dependencies_newer(G, Source, TargetTime) ->
     case digraph:vertex(G, Source) of
         false -> true;
         {Source, PropagatedStamp} ->
-            is_tuple(PropagatedStamp) andalso PropagatedStamp > TargetTime
+            case file_datetime(PropagatedStamp) of
+                true -> PropagatedStamp > TargetTime;
+                false -> true
+            end
     end.
+
+%% Native rebar DAG propagation labels are file datetimes. Unknown labels
+%% cannot establish freshness, so the exported timestamp predicate errs on
+%% the side of recompilation; production needed_files also validates marker
+%% metadata and input snapshots.
+file_datetime({{Year, Month, Day}, {Hour, Minute, Second}})
+  when is_integer(Year), is_integer(Month), is_integer(Day),
+       is_integer(Hour), is_integer(Minute), is_integer(Second),
+       Month >= 1, Month =< 12, Day >= 1, Day =< 31,
+       Hour >= 0, Hour =< 23, Minute >= 0, Minute =< 59,
+       Second >= 0, Second =< 59 -> true;
+file_datetime(_) -> false.
 
 %% @doc Convert source file path to target (beam) file path
 -spec source_to_target(

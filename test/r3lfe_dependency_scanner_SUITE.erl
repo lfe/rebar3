@@ -27,6 +27,8 @@
          scan_closure_transitive_hrl_parent_context/1,
          classify_include_patterns/1,
          scan_file_with_cache_disabled/1,
+         reader_evaluation_worker_boundary/1,
+         same_source_include_root_order/1,
          scan_content_complex_patterns/1,
          parse_include_forms_edge_cases/1,
          scan_file_read_error/1,
@@ -57,6 +59,8 @@ all() ->
      scan_closure_transitive_hrl_parent_context,
      classify_include_patterns,
      scan_file_with_cache_disabled,
+     reader_evaluation_worker_boundary,
+     same_source_include_root_order,
      scan_content_complex_patterns,
      parse_include_forms_edge_cases,
      scan_file_read_error,
@@ -460,12 +464,13 @@ extract_include_path_malformed(_Config) ->
 scan_content_syntax_agreement(_Config) ->
     Content =
         ";; (include-file \"comment.lfe\")\n"
-        "(defmodule syntax-agreement (export (value 0))\n"
-        "  (include-file \"attribute-data.lfe\")\n"
-        "  (defun value () \"(include-file \\\"string.lfe\\\")\"))\n"
-        "'(include-file \"quoted.lfe\")\n"
-        "`(include-lib \"quoted/library.lfe\")\n"
-        "(progn (include-file \"progn.lfe\") (include-file \"unicodé.lfe\"))\n",
+        "(defmodule syntax_agreement (export (value 0)) "
+        "(include-file \"attribute-data.lfe\"))\n"
+        "(defun value () \"(include-file \\\"string.lfe\\\")\")\n"
+        "(defun quoted () '(include-file \"quoted.lfe\"))\n"
+        "(defun backquoted () `(include-lib \"quoted/library.lfe\"))\n"
+        "(progn (include-file \"progn.lfe\" ; trailing include comment\n"
+        "        (include-file \"unicodé.lfe\" ))\n",
     Includes = r3lfe_dependency_scanner:scan_content(Content),
     ?assertEqual([{include_file, "progn.lfe"}, {include_file, "unicodé.lfe"}], Includes),
     ?assertEqual([], r3lfe_dependency_scanner:parse_include_forms(
@@ -477,6 +482,81 @@ scanner_rejects_reader_evaluation(_Config) ->
     Content = "#. (erlang:put r3lfe_scanner_reader_eval executed)",
     ?assertEqual([], r3lfe_dependency_scanner:scan_content(Content)),
     ?assertEqual(undefined, get(r3lfe_scanner_reader_eval)),
+    ?assertEqual([], r3lfe_dependency_scanner:scan_content("#B(65)")),
+    ok.
+
+reader_evaluation_worker_boundary(Config) ->
+    Root = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(Root),
+    AppDir = maps:get(dir, AppData),
+    Source = filename:join(maps:get(src_dir, AppData), "reader_effect.lfe"),
+    Counter = filename:join(Root, "reader-counter"),
+    Ebin = maps:get(ebin_dir, AppData),
+    SourceText = io_lib:format(
+        "(defmodule reader_effect (export (value 0)))~n"
+        "(defun value () #. (progn (call 'file 'write_file ~p \"x\" '(append)) 901))~n",
+        [Counter]),
+    test_utils:write_file(Source, SourceText),
+    Closure = r3lfe_dependency_scanner:scan_closure(
+        Source, AppDir, [], #{cache => false}),
+    ?assertEqual(conservative, maps:get(status, Closure)),
+    ?assertNot(filelib:is_file(Counter)),
+    BinarySource = filename:join(maps:get(src_dir, AppData), "binary-reader.lfe"),
+    test_utils:write_file(BinarySource, "#B(65)\n"),
+    BinaryClosure = r3lfe_dependency_scanner:scan_closure(
+        BinarySource, AppDir, [], #{cache => false}),
+    ?assertEqual(conservative, maps:get(status, BinaryClosure)),
+    ok = r3lfe_compile_worker:compile_file(Source, Ebin, []),
+    Beam = filename:join(Ebin, "reader_effect.beam"),
+    {module, reader_effect} = code:load_abs(filename:rootname(Beam)),
+    ?assertEqual(901, reader_effect:value()),
+    ?assertEqual({ok, <<"x">>}, file:read_file(Counter)),
+    _ = r3lfe_dependency_scanner:scan_closure(Source, AppDir, [], #{cache => false}),
+    ?assertEqual({ok, <<"x">>}, file:read_file(Counter)),
+    ok = r3lfe_compile_worker:compile_file(Source, Ebin, []),
+    ?assertEqual(901, reader_effect:value()),
+    ?assertEqual({ok, <<"xx">>}, file:read_file(Counter)),
+    _ = code:purge(reader_effect),
+    _ = code:delete(reader_effect),
+    ok.
+
+same_source_include_root_order(Config) ->
+    Root = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(Root),
+    AppDir = maps:get(dir, AppData),
+    SrcDir = maps:get(src_dir, AppData),
+    Source = filename:join(SrcDir, "same-context.lfe"),
+    Z = filename:join(Root, "z-root"),
+    A = filename:join(Root, "a-root"),
+    OutZ = filename:join(Root, "ebin-z"),
+    OutA = filename:join(Root, "ebin-a"),
+    ok = filelib:ensure_dir(filename:join(Z, "placeholder")),
+    ok = filelib:ensure_dir(filename:join(A, "placeholder")),
+    test_utils:write_file(filename:join(Z, "choose.lfe"),
+                          "(defmacro selected () 901)\n"),
+    test_utils:write_file(filename:join(A, "choose.lfe"),
+                          "(defmacro selected () 102)\n"),
+    test_utils:write_file(Source,
+        "(defmodule same_context (export (value 0)))\n"
+        "(include-file \"choose.lfe\")\n"
+        "(defun value () (selected))\n"),
+    Stamp = filelib:last_modified(Source),
+    lists:foreach(
+        fun({Dirs, ExpectedPath, OutDir, ExpectedValue}) ->
+            Closure = r3lfe_dependency_scanner:scan_closure(
+                Source, AppDir, Dirs, #{}),
+            ?assertEqual(complete, maps:get(status, Closure)),
+            ?assert(lists:member(filename:absname(ExpectedPath), maps:get(files, Closure))),
+            ok = r3lfe_compile_worker:compile_file(Source, OutDir, [{i, hd(Dirs)}]),
+            Beam = filename:join(OutDir, "same_context.beam"),
+            {module, same_context} = code:load_abs(filename:rootname(Beam)),
+            ?assertEqual(ExpectedValue, same_context:value()),
+            _ = code:purge(same_context),
+            _ = code:delete(same_context)
+        end,
+        [{[Z, A], filename:join(Z, "choose.lfe"), OutZ, 901},
+         {[A, Z], filename:join(A, "choose.lfe"), OutA, 102}]),
+    ?assertEqual(Stamp, filelib:last_modified(Source)),
     ok.
 
 scan_closure_transitive(Config) ->

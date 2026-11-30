@@ -418,8 +418,10 @@ ROOT
     rm "$extra"
     run_reject "$dir" "$mode-missing-header-first" compile
     [ "$(worker_count "$LOG")" -gt 0 ] || fail "$mode missing-header attempt did not reach LFE worker"
+    grep -Fq 'no_include,file,"extra.lfe"' "$LOG" || fail "$mode first missing-header rejection lacked the compiler diagnostic"
     run_reject "$dir" "$mode-missing-header-repeat" compile
     [ "$(worker_count "$LOG")" -gt 0 ] || fail "$mode missing-header retry did not reach LFE worker"
+    grep -Fq 'no_include,file,"extra.lfe"' "$LOG" || fail "$mode repeated missing-header rejection lacked the compiler diagnostic"
 
     cat > "$root" <<'ROOT'
 (include-file "leaf.lfe")
@@ -446,6 +448,54 @@ EXTRA
     run_compile_success "$dir" "$app" "$module" "$mode-missing-output-noop" 59 9 0
 }
 
+exercise_syntax() {
+    local dir="$1" app="$2" module="$3" main="$dir/src/main.lfe"
+    mkdir -p "$dir/include"
+    cat > "$dir/include/inert.lfe" <<'INERT'
+(defmacro should-not-load () 999)
+INERT
+    cat > "$dir/include/root.lfe" <<'ROOT'
+(defmacro root-bonus () 0)
+ROOT
+    cat > "$main" <<'LFE'
+;; (include-file "inert.lfe")
+(defmodule syntax_probe (export (value 0) (choice 0))
+  (include-file "inert.lfe"))
+(progn (include-file "leaf.lfe") ; whitespace/comment boundary
+       (include-file "local.lfe" ))
+(progn (include-lib "root.lfe" )
+       (include-lib "lfe/include/clj.lfe"))
+(include-file "choose.lfe")
+(defun value () (+ (answer) (local-bonus) (root-bonus)))
+(defun choice () (selected-choice))
+(defun quoted-data () '(include-file "inert.lfe"))
+(defun backquoted-data () `(include-file "inert.lfe"))
+(defun string-data () "(include-file \"inert.lfe\")")
+LFE
+    cp "$main" "$dir/main.original"
+    source_population "$dir" flat
+    capture_snapshot "$main" "$dir/main.snapshot"
+    run_compile_success "$dir" "$app" "$module" syntax-flat-cold 42 3 1
+    grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG" || fail "syntax cold compile omitted importer"
+    assert_candidate_runtime "$dir" syntax-flat-cold
+    capture_snapshot "$dir/_build/default/lib/$app/ebin/$module.beam" "$dir/syntax-beam.snapshot"
+    run_compile_success "$dir" "$app" "$module" syntax-flat-noop 42 3 0
+
+    cat > "$dir/include/inert.lfe" <<'INERT'
+(defmacro should-not-load () 1000)
+INERT
+    set_input_stamp "$dir/include/inert.lfe" 2000000004
+    run_compile_success "$dir" "$app" "$module" syntax-inert-edit 42 3 0
+    assert_snapshot "$dir/_build/default/lib/$app/ebin/$module.beam" "$dir/syntax-beam.snapshot"
+
+    cat > "$dir/include/root.lfe" <<'ROOT'
+(defmacro root-bonus () 10)
+ROOT
+    set_input_stamp "$dir/include/root.lfe" 2000000005
+    run_compile_success "$dir" "$app" "$module" syntax-includelib-root-edit 52 3 1
+    run_compile_success "$dir" "$app" "$module" syntax-includelib-post-edit-noop 52 3 0
+}
+
 EARLY_FLAT="$RUN_ROOT/consumers/early-flat-é"
 write_project "$EARLY_FLAT" early_flat_e2e main.lfe flat_probe
 MAIN_RELATIVE=main.lfe
@@ -454,6 +504,11 @@ EARLY_MIXED="$RUN_ROOT/consumers/early-mixed"
 write_project "$EARLY_MIXED" early_mixed_e2e nested/main.lfe nested_probe
 MAIN_RELATIVE=nested/main.lfe
 exercise_early "$EARLY_MIXED" early_mixed_e2e nested_probe mixed nested/main.lfe
+
+SYNTAX_FLAT="$RUN_ROOT/consumers/syntax-flat-é"
+write_project "$SYNTAX_FLAT" syntax_flat_e2e main.lfe syntax_probe
+MAIN_RELATIVE=main.lfe
+exercise_syntax "$SYNTAX_FLAT" syntax_flat_e2e syntax_probe
 
 MATRIX_FLAT="$RUN_ROOT/consumers/matrix-flat-é"
 write_project "$MATRIX_FLAT" matrix_flat_e2e main.lfe flat_probe

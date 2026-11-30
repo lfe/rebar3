@@ -36,7 +36,8 @@
     check_dependencies_newer_dependency_modified/1,
     completion_record_tracks_transitive_inputs_and_outputs/1,
     unicode_source_marker_path/1,
-    escaping_output_rejected_without_touching_foreign_file/1
+    escaping_output_rejected_without_touching_foreign_file/1,
+    needs_compilation_unknown_native_stamp/1
 ]).
 
 %%====================================================================
@@ -66,7 +67,8 @@ all() ->
         check_dependencies_newer_dependency_modified,
         completion_record_tracks_transitive_inputs_and_outputs,
         unicode_source_marker_path,
-        escaping_output_rejected_without_touching_foreign_file
+        escaping_output_rejected_without_touching_foreign_file,
+        needs_compilation_unknown_native_stamp
     ].
 
 init_per_suite(Config) ->
@@ -630,4 +632,24 @@ escaping_output_rejected_without_touching_foreign_file(Config) ->
             Source, Root, OutDir, Snapshot, [Escaping], {2026, 1, 1}, [])),
     ?assertEqual({ok, <<"untouched">>}, file:read_file(Foreign)),
     ?assertNot(filelib:is_file(r3lfe_incremental:marker_path(Root, Source))),
+    ok.
+
+needs_compilation_unknown_native_stamp(Config) ->
+    Root = ?config(test_dir, Config),
+    Source = filename:join(Root, "unknown-stamp.lfe"),
+    Ebin = filename:join(Root, "ebin"),
+    test_utils:write_file(Source,
+        "(defmodule unknown_stamp)\n(defun value () 1)\n"),
+    ok = r3lfe_compile_worker:compile_file(Source, Ebin, []),
+    Beam = filename:join(Ebin, "unknown_stamp.beam"),
+    ?assert(filelib:is_regular(Beam)),
+    OutMappings = [{".beam", Ebin}],
+    lists:foreach(
+        fun(Label) ->
+            G = digraph:new([acyclic]),
+            digraph:add_vertex(G, Source, Label),
+            ?assert(r3lfe_compiler_mod:needs_compilation(G, Source, OutMappings)),
+            digraph:delete(G)
+        end,
+        [[], 0, unknown]),
     ok.
