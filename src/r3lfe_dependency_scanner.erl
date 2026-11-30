@@ -237,15 +237,30 @@ scan_hrl(Path, State) ->
         {ok, Forms} ->
             case [E || {error, E} <- Forms] of
                 [] ->
-                    Includes = [filename:absname(File) || {attribute, _, file, {File, _}} <- Forms,
-                                  filename:absname(File) =/= Path],
-                    scan_includes(Includes, State);
+                    IncludedFiles = unique_paths(
+                        [filename:absname(File) ||
+                            {attribute, _, file, {File, _}} <- Forms,
+                            filename:absname(File) =/= Path]),
+                    record_epp_files(IncludedFiles, State);
                 _ -> conservative(State)
             end;
         _ -> conservative(State)
     catch _:_ -> conservative(State) end.
-scan_includes([], State) -> State;
-scan_includes([Path | Rest], State0) -> scan_includes(Rest, scan_one(Path, State0)).
+
+record_epp_files([], State) -> State;
+record_epp_files([Path | Rest], State0) ->
+    case filelib:is_regular(Path) of
+        false -> conservative(State0);
+        true ->
+            Abs = filename:absname(Path),
+            case sets:is_element(Abs, maps:get(seen, State0)) of
+                true -> record_epp_files(Rest, State0);
+                false ->
+                    State1 = State0#{seen := sets:add_element(Abs, maps:get(seen, State0)),
+                                     files := [Abs | maps:get(files, State0)]},
+                    record_epp_files(Rest, State1)
+            end
+    end.
 conservative(State) -> State#{status := conservative}.
 unique_paths(Paths) -> unique_paths(Paths, sets:new(), []).
 unique_paths([], _Seen, Acc) -> lists:reverse(Acc);

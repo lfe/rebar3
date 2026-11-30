@@ -34,7 +34,9 @@
     needed_files_parallel_compilation/1,
     check_dependencies_newer_dependency_missing/1,
     check_dependencies_newer_dependency_modified/1,
-    completion_record_tracks_transitive_inputs_and_outputs/1
+    completion_record_tracks_transitive_inputs_and_outputs/1,
+    unicode_source_marker_path/1,
+    escaping_output_rejected_without_touching_foreign_file/1
 ]).
 
 %%====================================================================
@@ -62,7 +64,9 @@ all() ->
         needed_files_parallel_compilation,
         check_dependencies_newer_dependency_missing,
         check_dependencies_newer_dependency_modified,
-        completion_record_tracks_transitive_inputs_and_outputs
+        completion_record_tracks_transitive_inputs_and_outputs,
+        unicode_source_marker_path,
+        escaping_output_rejected_without_touching_foreign_file
     ].
 
 init_per_suite(Config) ->
@@ -595,4 +599,35 @@ completion_record_tracks_transitive_inputs_and_outputs(Config) ->
     ?assertEqual(Snapshot, r3lfe_incremental:recorded_inputs(G, Source, Root)),
     ?assertNot(r3lfe_incremental:fresh(G, Source, Root, OutDir, Closure, Future)),
     digraph:delete(G),
+    ok.
+
+unicode_source_marker_path(Config) ->
+    Root = ?config(test_dir, Config),
+    Source = filename:join(Root, "café.lfe"),
+    OutDir = filename:join(Root, "ebin"),
+    test_utils:write_file(Source, "(defmodule cafe)\n"),
+    Snapshot = [{Source, filelib:last_modified(Source)}],
+    {ok, Tracked} = r3lfe_incremental:track_success(
+        Source, Root, OutDir, Snapshot, [], {2026, 1, 1}, []),
+    Marker = r3lfe_incremental:marker_path(Root, Source),
+    ?assert(filelib:is_regular(Marker)),
+    {ok, <<>>} = file:read_file(Marker),
+    ?assert(lists:any(fun({_S, Target, _Meta}) -> Target =:= Marker end, Tracked)),
+    ok.
+
+escaping_output_rejected_without_touching_foreign_file(Config) ->
+    Root = ?config(test_dir, Config),
+    Source = filename:join(Root, "source.lfe"),
+    OutDir = filename:join(Root, "ebin"),
+    ForeignDir = filename:join(Root, "foreign"),
+    Foreign = filename:join(ForeignDir, "sentinel.beam"),
+    test_utils:write_file(Source, "(defmodule source)\n"),
+    test_utils:write_file(Foreign, <<"untouched">>),
+    Escaping = filename:join([OutDir, "..", "foreign", "sentinel.beam"]),
+    Snapshot = [{Source, filelib:last_modified(Source)}],
+    ?assertMatch({error, {artifact_outside_ebin, _}},
+        r3lfe_incremental:track_success(
+            Source, Root, OutDir, Snapshot, [Escaping], {2026, 1, 1}, [])),
+    ?assertEqual({ok, <<"untouched">>}, file:read_file(Foreign)),
+    ?assertNot(filelib:is_file(r3lfe_incremental:marker_path(Root, Source))),
     ok.

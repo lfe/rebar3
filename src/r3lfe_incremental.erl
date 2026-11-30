@@ -15,7 +15,7 @@ artifact_ext() -> ?MARKER_EXT.
 -spec marker_path(file:filename(), file:filename()) -> file:filename().
 marker_path(CacheRoot, Source) ->
     CacheDir = rebar_dir:local_cache_dir(CacheRoot),
-    Hash = hex(crypto:hash(sha256, filename:absname(Source))),
+    Hash = hex(crypto:hash(sha256, term_to_binary(filename:absname(Source)))),
     filename:join([CacheDir, "r3lfe", Hash ++ ?MARKER_EXT]).
 
 -spec recorded_inputs(digraph:graph(), file:filename(), file:filename()) -> snapshot().
@@ -119,7 +119,17 @@ normalize_outputs([Other | _], _Ebin, _Acc) -> {error, {invalid_output_path, Oth
 inside(Path, Root) ->
     PathParts = filename:split(Path),
     RootParts = filename:split(Root),
-    length(PathParts) > length(RootParts) andalso lists:prefix(RootParts, PathParts).
+    case length(PathParts) > length(RootParts) andalso lists:prefix(RootParts, PathParts) of
+        false -> false;
+        true ->
+            RelativeParts = lists:nthtail(length(RootParts), PathParts),
+            Relative = filename:join(RelativeParts),
+            case filelib:safe_relative_path(Relative, Root) of
+                unsafe -> false;
+                "" -> false;
+                _SafeRelative -> true
+            end
+    end.
 
 outputs_exist(EbinDir, Outputs) when is_list(Outputs) ->
     lists:all(fun(Path) ->

@@ -243,9 +243,10 @@ Compile certain files before others:
 ### Header dependencies and incremental builds
 
 The scanner follows literal `include-file` and `include-lib` forms in
-executable top-level forms, `progn`, and module bodies. It follows transitive
-LFE includes and active Erlang header (`.hrl`) includes. Comments, strings,
-quoted data, and ordinary function or macro bodies do not add dependencies.
+executable top-level forms and `progn`. Module attributes are data, and
+ordinary function or macro bodies are not traversed. It follows transitive LFE
+includes and the active Erlang header (`.hrl`) files selected by the native
+preprocessor.
 
 Generated include names, compile-time evaluation, unknown top-level macros,
 malformed input, and unresolved includes are treated conservatively: the file

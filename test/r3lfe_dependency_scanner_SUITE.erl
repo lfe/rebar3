@@ -24,6 +24,7 @@
          scan_closure_transitive/1,
          scan_closure_generated_include/1,
          scan_closure_transitive_hrl/1,
+         scan_closure_transitive_hrl_parent_context/1,
          classify_include_patterns/1,
          scan_file_with_cache_disabled/1,
          scan_content_complex_patterns/1,
@@ -53,6 +54,7 @@ all() ->
      scan_closure_transitive,
      scan_closure_generated_include,
      scan_closure_transitive_hrl,
+     scan_closure_transitive_hrl_parent_context,
      classify_include_patterns,
      scan_file_with_cache_disabled,
      scan_content_complex_patterns,
@@ -526,4 +528,34 @@ scan_closure_transitive_hrl(Config) ->
     ?assertEqual(complete, maps:get(status, Result)),
     ?assert(lists:member(filename:absname(Hrl), maps:get(files, Result))),
     ?assert(lists:member(filename:absname(Leaf), maps:get(files, Result))),
+    ok.
+
+scan_closure_transitive_hrl_parent_context(Config) ->
+    TestDir = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(TestDir),
+    AppDir = maps:get(dir, AppData),
+    IncludeDir = maps:get(include_dir, AppData),
+    Source = filename:join(maps:get(src_dir, AppData), "hrl-context.lfe"),
+    Root = filename:join(IncludeDir, "context-root.hrl"),
+    Child = filename:join(IncludeDir, "context-child.hrl"),
+    Good = filename:join(IncludeDir, "active-good.hrl"),
+    test_utils:write_file(Source,
+        "(include-file \"context-root.hrl\")\n(defmodule hrl-context)\n"),
+    test_utils:write_file(Root,
+        "-define(ENABLED, 1).\n-include(\"context-child.hrl\").\n"),
+    test_utils:write_file(Child,
+        "-ifdef(ENABLED).\n"
+        "-include(\"active-good.hrl\").\n"
+        "-else.\n"
+        "-include(\"inactive-missing.hrl\").\n"
+        "-endif.\n"),
+    test_utils:write_file(Good, "-define(ACTIVE, 1).\n"),
+    Result = r3lfe_dependency_scanner:scan_closure(
+        Source, AppDir, [IncludeDir], #{cache => false}),
+    ?assertEqual(complete, maps:get(status, Result)),
+    Files = maps:get(files, Result),
+    ?assert(lists:member(filename:absname(Root), Files)),
+    ?assert(lists:member(filename:absname(Child), Files)),
+    ?assert(lists:member(filename:absname(Good), Files)),
+    ?assertNot(lists:any(fun(P) -> filename:basename(P) =:= "inactive-missing.hrl" end, Files)),
     ok.
