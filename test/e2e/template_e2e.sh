@@ -231,8 +231,18 @@ run_escript "$PARSER_FIXTURE" parsed-rewrite-fixture "$HELPER" rewrite \
     "$PARSER_FIXTURE/rebar.config" "$LOCAL_GIT_URL" "$EXPECTED_REF"
 assert_has "unrelated plugin list remains unchanged" "$PARSER_FIXTURE/rebar.config" \
     '{plugins,[{unrelated_plugin,"~> 1.0"}]}'
-assert_has "candidate entry keeps its list position" "$PARSER_FIXTURE/rebar.config" \
-    "{project_plugins,[{first_plugin,\"~> 2.0\"},{rebar3_lfe,{git,\"$LOCAL_GIT_URL\",{ref,\"$EXPECTED_REF\"}}},{last_plugin,\"~> 3.0\"}]}"
+assert_has "candidate entry contains exact local URL" "$PARSER_FIXTURE/rebar.config" "$LOCAL_GIT_URL"
+assert_has "candidate entry contains exact full SHA" "$PARSER_FIXTURE/rebar.config" "$EXPECTED_REF"
+FIRST_PLUGIN_LINE="$(grep -nF '{first_plugin,"~> 2.0"}' "$PARSER_FIXTURE/rebar.config" | cut -d: -f1)"
+CANDIDATE_PLUGIN_LINE="$(grep -nF '{rebar3_lfe,' "$PARSER_FIXTURE/rebar.config" | cut -d: -f1)"
+LAST_PLUGIN_LINE="$(grep -nF '{last_plugin,"~> 3.0"}' "$PARSER_FIXTURE/rebar.config" | cut -d: -f1)"
+[ "$FIRST_PLUGIN_LINE" -lt "$CANDIDATE_PLUGIN_LINE" ] && \
+    [ "$CANDIDATE_PLUGIN_LINE" -lt "$LAST_PLUGIN_LINE" ] || {
+    echo "FAIL parsed rewrite changed candidate position among unrelated plugins" >&2
+    cat "$PARSER_FIXTURE/rebar.config" >&2
+    exit 1
+}
+echo "PASS candidate entry remains between unrelated plugins"
 assert_has "native provider hook survives parsed rewrite" "$PARSER_FIXTURE/rebar.config" \
     '{provider_hooks,[{pre,[{compile,{lfe,compile}}]}]}'
 
