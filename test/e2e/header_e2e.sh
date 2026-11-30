@@ -196,11 +196,11 @@ LEAF
 mkdir -p "$RUN_ROOT/consumers"
 FLAT="$RUN_ROOT/consumers/flat"
 write_project "$FLAT" flat_e2e src/main.lfe flat_probe
-exercise_noop_edit "$FLAT" flat_e2e flat_probe flat src/main.lfe
+exercise_noop_edit "$FLAT" flat_e2e flat_probe flat main.lfe
 
 MIXED="$RUN_ROOT/consumers/mixed"
 write_project "$MIXED" mixed_e2e nested/main.lfe nested_probe
-exercise_noop_edit "$MIXED" mixed_e2e nested_probe mixed src/nested/main.lfe
+exercise_noop_edit "$MIXED" mixed_e2e nested_probe mixed nested/main.lfe
 
 echo "PASS early flat+mixed cold/no-op/transitive-edit/no-op vertical slice"
 echo "PIN $SOURCE_SHA"
