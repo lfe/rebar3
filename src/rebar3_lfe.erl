@@ -44,6 +44,7 @@ init(State) ->
         r3lfe_prv_versions,
         r3lfe_prv_run,
         r3lfe_prv_escriptize,
+        r3lfe_prv_do,
         r3lfe_prv_run_escript,
         r3lfe_prv_run_release,
         r3lfe_prv_confabulate,

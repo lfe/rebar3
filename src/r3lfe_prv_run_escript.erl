@@ -100,8 +100,10 @@ format_error({execution_failed, command_timeout}) ->
     "Escript command timed out";
 format_error({execution_failed, {command_start_failed, Reason}}) ->
     io_lib:format("Could not start escript: ~p", [Reason]);
+format_error({execution_failed, {command_output_failed, Reason}}) ->
+    io_lib:format("Could not stream escript output: ~p", [Reason]);
 format_error({execution_failed, {command_cleanup_failed, Reason}}) ->
-    io_lib:format("Escript timed out and child cleanup failed: ~p", [Reason]);
+    io_lib:format("Escript child cleanup failed: ~p", [Reason]);
 format_error({execution_failed, Reason}) ->
     io_lib:format("Escript execution failed: ~p", [Reason]);
 format_error(Reason) ->

@@ -28,7 +28,8 @@
     escriptize_provider_registers/1,
     run_provider_registers/1,
     release_provider_registers/1,
-    confabulate_provider_registers/1
+    confabulate_provider_registers/1,
+    do_provider_registers/1
 ]).
 
 %%====================================================================
@@ -51,7 +52,8 @@ all() ->
         escriptize_provider_registers,
         run_provider_registers,
         release_provider_registers,
-        confabulate_provider_registers
+        confabulate_provider_registers,
+        do_provider_registers
     ].
 
 init_per_suite(Config) ->
@@ -190,7 +192,7 @@ all_providers_register(_Config) ->
     ExpectedProviders = [
         compile, clean, repl, ltest, release,
         versions, run, escriptize, 'run-escript',
-        'run-release', confabulate
+        'run-release', confabulate, do
     ],
 
     %% Count providers in lfe namespace
@@ -344,4 +346,15 @@ confabulate_provider_registers(_Config) ->
 
     %% Should have at least one provider
     ?assert(length(Providers) > 0, "Confabulate provider should be registered"),
+    ok.
+
+do_provider_registers(_Config) ->
+    State = rebar_state:new(),
+    {ok, State1} = r3lfe_prv_do:init(State),
+    Providers = rebar_state:providers(State1),
+    ?assert(lists:any(fun(P) ->
+        providers:module(P) =:= r3lfe_prv_do andalso
+        providers:namespace(P) =:= lfe andalso
+        providers:impl(P) =:= do
+    end, Providers)),
     ok.

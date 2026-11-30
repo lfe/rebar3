@@ -163,6 +163,9 @@ run_release_no_command_error(_Config) ->
     {error, ErrorMsg} = Result,
     ?assert(string:find(ErrorMsg, "No command") =/= nomatch),
 
+    SeparatorOnly = rebar_state:command_args(rebar_state:new(), ["--"]),
+    ?assertMatch({error, _}, r3lfe_prv_run_release:do(SeparatorOnly)),
+
     ok.
 
 run_release_script_not_found_error(Config) ->
@@ -290,6 +293,15 @@ get_command_args_preserves_arguments(_Config) ->
     CommandArgs = r3lfe_prv_run_release:get_command_args(State1),
     ?assertEqual(Args, CommandArgs),
 
+    Separated = rebar_state:command_args(State, ["--" | Args]),
+    ?assertEqual(r3lfe_prv_run_release:get_command(Separated),
+                 hd(r3lfe_prv_run_release:get_command_args(Separated))),
+    ?assertEqual(Args, r3lfe_prv_run_release:get_command_args(Separated)),
+
+    LaterSeparator = rebar_state:command_args(State, ["--", "escript", "script", "--", "payload"]),
+    ?assertEqual(["escript", "script", "--", "payload"],
+                 r3lfe_prv_run_release:get_command_args(LaterSeparator)),
+
     ok.
 
 get_command_empty(_Config) ->
@@ -298,6 +310,10 @@ get_command_empty(_Config) ->
 
     Command = r3lfe_prv_run_release:get_command(State1),
     ?assertEqual(undefined, Command),
+
+    SeparatorOnly = rebar_state:command_args(State, ["--"]),
+    ?assertEqual(undefined, r3lfe_prv_run_release:get_command(SeparatorOnly)),
+    ?assertEqual([], r3lfe_prv_run_release:get_command_args(SeparatorOnly)),
 
     ok.
 
@@ -351,10 +367,12 @@ run_release_forwards_arguments(Config) ->
     State = create_test_state(TestDir, "myapp", RelOut),
     RelDir = filename:join([RelOut, "myapp", "bin"]),
     ScriptPath = filename:join(RelDir, "myapp"),
+    ArgvFile = filename:join(TestDir, "release-argv.bin"),
     ok = filelib:ensure_dir(filename:join(RelDir, "dummy")),
     Script = [
         "#!/bin/sh\n",
-        "if [ \"$1\" = \"eval\" ] && [ \"$2\" = \"otp_root_server:ping().\" ]; then\n",
+        "printf '%s\\0' \"$@\" > '", ArgvFile, "'\n",
+        "if [ \"$1\" = \"eval\" ] && [ \"$2\" = \"otp_root_server:ping().\" ] && [ \"$#\" = 5 ]; then\n",
         "  echo forwarded\n",
         "  exit 0\n",
         "fi\n",
@@ -363,7 +381,8 @@ run_release_forwards_arguments(Config) ->
     ],
     test_utils:write_file(ScriptPath, Script),
     ok = file:change_mode(ScriptPath, 8#755),
-    State1 = rebar_state:command_args(State, ["eval", "otp_root_server:ping()."]),
+    Args = ["eval", "otp_root_server:ping().", "", ",", "quote'and\""],
+    State1 = rebar_state:command_args(State, Args),
 
     ct:capture_start(),
     Result = r3lfe_prv_run_release:do(State1),
@@ -373,6 +392,8 @@ run_release_forwards_arguments(Config) ->
     ?assertMatch({ok, _}, Result),
     ?assert(string:find(Output, "forwarded") =/= nomatch),
     ?assertEqual(nomatch, string:find(Output, "missing-args")),
+    {ok, ActualArgv} = file:read_file(ArgvFile),
+    ?assertEqual(iolist_to_binary(lists:join([0], Args) ++ [0]), ActualArgv),
 
     ok.
 

@@ -447,9 +447,18 @@ unless a timeout is configured. To set an inactivity timeout in milliseconds
 ```
 
 Use `{command_timeout, infinity}` to state the unbounded default explicitly.
-On timeout, the runner terminates and observes the immediate child process, then
-closes its port. It does not supervise detached grandchildren. The executable
-must already be executable; the command does not change its file mode.
+On timeout, output failure, or caller disconnect, the runner terminates and
+observes the owned process group. On normal completion it does not signal the
+group, so a background process intentionally left running by the command is
+preserved. The executable must already be executable; the command does not
+change its file mode. Building the plugin builds the Hex-managed `erlexec`
+native helper, which requires a C++ compiler and `make` on platforms supported
+by that dependency. Runtime command execution requires `SHELL` to name a usable
+POSIX-compatible command shell. Before starting a user command, the plugin
+checks that this shell can run the fixed builtin needed for owned-process
+cleanup. A missing, nonexistent, or non-shell executable such as
+`/usr/bin/true` fails before the user command starts. The plugin does not set
+`SHELL` or substitute another shell.
 
 **Examples:**
 ```bash
@@ -474,6 +483,18 @@ Execute commands on a built LFE OTP release.
 ```bash
 rebar3 lfe run-release COMMAND [ARGS...]
 ```
+
+For an exact, noninteractive argument vector, place `--` immediately after
+`run-release`. The command and every following value are passed as data; empty
+strings, commas, and another `--` are preserved. For example, this passes an
+empty argument followed by a literal comma:
+
+```bash
+rebar3 lfe run-release -- escript bin/probe.escript "" ","
+```
+
+The existing form without this separator remains available for release
+management commands such as `start`, `status`, and `stop`.
 
 **Common Commands:**
 ```bash
@@ -503,13 +524,18 @@ rebar3 lfe run-release eval "application:which_applications()."
 ```
 
 For noninteractive commands, stdout and stderr are streamed together, the
-child's exit status is returned, and stdin is not forwarded. Their default
+child's nonzero status is reported as a command failure, and stdin is not
+forwarded. Rebar3 or the generated relx launcher may normalize numeric status
+at the outer CLI boundary, so the exact child status is not promised by every
+layer. Their default
 inactivity timeout is 30 seconds; output resets the timer. Configure another
 positive number of milliseconds or `infinity` with the same `{lfe,
 [{command_timeout, Value}]}` setting shown above. This is an inactivity timeout,
-not a total runtime limit. On timeout, the immediate child is terminated and
-observed before the port is closed; detached grandchildren are outside this
-runner's ownership. The timeout setting applies to noninteractive commands;
+not a total runtime limit. On timeout, output failure, or caller disconnect,
+the runner terminates and observes the owned process group, including foreground
+work performed by the generated `relx_escript` launcher. On normal completion
+it does not signal that group, so intentionally surviving background processes
+are preserved. The timeout setting applies to noninteractive commands;
 console, remote-console, attach, and foreground continue through the existing
 interactive path.
 The release script must already have its executable bit set; `run-release`

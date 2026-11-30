@@ -121,7 +121,9 @@ format_error({release_command_failed, Status}) ->
 format_error(release_command_timeout) ->
     "Release command timed out";
 format_error({release_command_cleanup_failed, Reason}) ->
-    io_lib:format("Release command timed out and child cleanup failed: ~p", [Reason]);
+    io_lib:format("Release command child cleanup failed: ~p", [Reason]);
+format_error({release_command_output_failed, Reason}) ->
+    io_lib:format("Could not stream release command output: ~p", [Reason]);
 format_error(Reason) ->
     io_lib:format("~p", [Reason]).
 
@@ -132,7 +134,7 @@ format_error(Reason) ->
 %% @doc Get the command from command line arguments
 -spec get_command(rebar_state:t()) -> string() | undefined.
 get_command(State) ->
-    Args = rebar_state:command_args(State),
+    Args = normalized_command_args(State),
 
     case Args of
         [] ->
@@ -144,13 +146,20 @@ get_command(State) ->
 %% @doc Get the full command vector from command line arguments.
 -spec get_command_args(rebar_state:t()) -> [string()].
 get_command_args(State) ->
-    Args = rebar_state:command_args(State),
+    Args = normalized_command_args(State),
 
     case Args of
         [] ->
             [];
         [_Command | Rest] ->
             [get_command(State) | Rest]
+    end.
+
+-spec normalized_command_args(rebar_state:t()) -> [string()].
+normalized_command_args(State) ->
+    case rebar_state:command_args(State) of
+        ["--" | Args] -> Args;
+        Args -> Args
     end.
 
 %% @doc Validate that the command is supported
@@ -295,6 +304,8 @@ execute_non_interactive(ReleaseScript, CommandArgs, Timeout) ->
             {error, release_command_timeout};
         {error, {command_cleanup_failed, Reason}} ->
             {error, {release_command_cleanup_failed, Reason}};
+        {error, {command_output_failed, Reason}} ->
+            {error, {release_command_output_failed, Reason}};
         {error, {command_start_failed, Reason}} ->
             {error, {run_error, {command_start_failed, Reason}}}
     end.
@@ -352,6 +363,8 @@ info(Description) ->
         "  rebar3 lfe run-release start~n"
         "  rebar3 lfe run-release status~n"
         "  rebar3 lfe run-release ping~n"
+        "  rebar3 lfe run-release -- escript bin/probe.escript \"\" \",\"~n"
+        "    Use -- for exact noninteractive argv; empty strings and commas are data.~n"
         "  rebar3 lfe run-release stop~n"
         "  rebar3 lfe run-release console~n"
         "~n"

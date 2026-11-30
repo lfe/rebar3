@@ -184,6 +184,15 @@ Without `--path`, `format` operates on the source directories configured in
 | 28         | 3.27    | 0.5.x  | ✅ Tested |
 | 27         | 3.27    | 0.5.x  | ✅ Tested |
 
+Building the plugin also builds the native helper from its Hex-managed
+`erlexec` dependency. A C++ compiler and `make` are required on platforms
+supported by that dependency's build hooks. At runtime, command execution
+requires `SHELL` to name a usable POSIX-compatible command shell. Before
+starting a user command, the plugin checks that this shell can run the fixed
+builtin needed by `erlexec`'s owned-process cleanup. A missing, nonexistent, or
+non-shell executable such as `/usr/bin/true` fails before the user command
+starts. The plugin does not set `SHELL` or substitute another shell.
+
 ## Breaking Changes from 0.4.x
 
 Version 0.5.0 is a **complete rewrite** with breaking changes:

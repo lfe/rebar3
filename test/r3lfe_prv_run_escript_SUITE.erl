@@ -27,8 +27,13 @@
     command_runner_preserves_argv_and_status/1,
     command_runner_eof_before_status/1,
     command_runner_invalid_timeout_and_spawn/1,
+    command_preflight_expired_deadline_preempts_queued_output/1,
     command_runner_timeout_kills_child/1,
     command_runner_output_resets_timeout/1,
+    command_runner_closed_output_device_cleans_child/1,
+    command_runner_preserves_call_cwd_and_environment/1,
+    command_runner_caller_disconnect_cleans_child/1,
+    command_runner_normal_exit_preserves_detached_child/1,
     run_escript_provider_reports_failure/1,
     determine_escript_path_from_config/1,
     format_error_escript_not_found/1,
@@ -54,8 +59,13 @@ all() ->
         command_runner_preserves_argv_and_status,
         command_runner_eof_before_status,
         command_runner_invalid_timeout_and_spawn,
+        command_preflight_expired_deadline_preempts_queued_output,
         command_runner_timeout_kills_child,
         command_runner_output_resets_timeout,
+        command_runner_closed_output_device_cleans_child,
+        command_runner_preserves_call_cwd_and_environment,
+        command_runner_caller_disconnect_cleans_child,
+        command_runner_normal_exit_preserves_detached_child,
         run_escript_provider_reports_failure,
         determine_escript_path_from_config,
         format_error_escript_not_found,
@@ -65,6 +75,7 @@ all() ->
 
 init_per_suite(Config) ->
     application:ensure_all_started(lfe),
+    application:ensure_all_started(erlexec),
     Config.
 
 end_per_suite(_Config) ->
@@ -191,7 +202,7 @@ command_runner_preserves_argv_and_status(Config) ->
     TestDir = ?config(test_dir, Config),
     Script = filename:join(TestDir, "argv fixture.sh"),
     ArgvFile = filename:join(TestDir, "argv.bin"),
-    Args = ["hello world", "", "quote'and\"", "123", "; touch must-not-exist",
+    Args = ["hello world", "", "quote'and\"", "123", ",", "; touch must-not-exist",
             "$(touch also-must-not-exist)"],
     ScriptText = [
         "#!/bin/sh\n",
@@ -213,6 +224,10 @@ command_runner_preserves_argv_and_status(Config) ->
     ?assert(string:find(Output, "runner-stderr-marker") =/= nomatch),
     ?assertNot(filelib:is_file("must-not-exist")),
     ?assertNot(filelib:is_file("also-must-not-exist")),
+    Exit73Script = filename:join(TestDir, "exit 73.sh"),
+    ok = write_executable(Exit73Script, "#!/bin/sh\nexit 73\n"),
+    ?assertEqual({error, {command_failed, 73}},
+        r3lfe_command:run(Exit73Script, [], infinity)),
     ok.
 
 command_runner_eof_before_status(Config) ->
@@ -230,32 +245,93 @@ command_runner_invalid_timeout_and_spawn(Config) ->
     ok = write_executable(Script, ["#!/bin/sh\ntouch '", Marker, "'\n"]),
     ?assertMatch({error, {command_start_failed, {invalid_command_timeout, 0}}},
         r3lfe_command:run(Script, [], 0)),
-    ?assertMatch({error, {command_start_failed, _}},
+    %% The native erlexec port reports an execve failure as child status 1 on
+    %% this platform, so preserve the status it actually reports.
+    ?assertEqual({error, {command_failed, 1}},
         r3lfe_command:run(filename:join(TestDir, "missing executable"), [], infinity)),
-    ?assertMatch({error, {command_start_failed, _}},
-        r3lfe_command:run(filename:join(TestDir, "not executable"), [], infinity)),
+    NonExecutable = filename:join(TestDir, "real non-executable"),
+    NonExecutableMarker = filename:join(TestDir, "non-executable-ran"),
+    ok = test_utils:write_file(NonExecutable,
+        ["#!/bin/sh\ntouch '", NonExecutableMarker, "'\n"]),
+    ok = file:change_mode(NonExecutable, 8#644),
+    {ok, BeforeInfo} = file:read_file_info(NonExecutable),
+    ?assertEqual({error, {command_failed, 1}},
+        r3lfe_command:run(NonExecutable, [], infinity)),
+    {ok, AfterInfo} = file:read_file_info(NonExecutable),
+    ?assertEqual(BeforeInfo#file_info.mode, AfterInfo#file_info.mode),
+    ?assertEqual(8#644, AfterInfo#file_info.mode band 8#777),
+    ?assertNot(filelib:is_file(NonExecutableMarker)),
     ?assertNot(filelib:is_file(Marker)),
+    ok.
+
+command_preflight_expired_deadline_preempts_queued_output(_Config) ->
+    Parent = self(),
+    Worker = spawn(fun() ->
+        process_flag(trap_exit, true),
+        {ok, LightPid, OsPid} = exec:run_link(["/bin/sleep", "30"],
+            [stdout, {stderr, stdout}, {stdin, close}], 3000),
+        Monitor = erlang:monitor(process, LightPid),
+        CallerMonitor = erlang:monitor(process, Parent),
+        lists:foreach(fun(_) ->
+            self() ! {stdout, OsPid, <<"already queued output">>}
+        end, lists:seq(1, 8)),
+        Result = r3lfe_command:collect_preflight(
+            Parent, CallerMonitor, LightPid, OsPid, Monitor,
+            erlang:monotonic_time(millisecond) - 1, <<>>),
+        erlang:demonitor(CallerMonitor, [flush]),
+        Parent ! {preflight_deadline_regression, self(), OsPid, Result}
+    end),
+    {OsPid, Result} = receive
+        {preflight_deadline_regression, Worker, ChildOsPid, ChildResult} ->
+            {ChildOsPid, ChildResult}
+    after 7000 -> ct:fail(preflight_deadline_regression_timed_out)
+    end,
+    ?assertEqual({error, {probe_timeout, <<>>}}, Result),
+    ?assertNot(pid_alive(integer_to_list(OsPid))),
     ok.
 
 command_runner_timeout_kills_child(Config) ->
     TestDir = ?config(test_dir, Config),
     Script = filename:join(TestDir, "silent child.sh"),
     PidFile = filename:join(TestDir, "child.pid"),
-    Marker = filename:join(TestDir, "late-marker"),
     ok = write_executable(Script, [
         "#!/bin/sh\n",
         "echo $$ > '", PidFile, "'\n",
         "echo child-ready\n",
-        "exec /bin/sleep 30\n",
-        "echo late > '", Marker, "'\n"
+        "exec /bin/sleep 30\n"
     ]),
-    PortsBefore = lists:sort(erlang:ports()),
+    Parent = self(),
+    Unrelated = spawn(fun() ->
+        process_flag(trap_exit, true),
+        {ok, LightPid, OsPid} = exec:run_link(["/bin/sleep", "30"],
+            [stdout, {stderr, stdout}, {stdin, close}], 3000),
+        Parent ! {unrelated_managed_child, self(), LightPid, OsPid},
+        receive
+            cleanup ->
+                _ = exec:stop_and_wait(LightPid, 3000),
+                Parent ! {unrelated_managed_child_cleaned, self()}
+        end
+    end),
+    OtherOsPid = receive
+        {unrelated_managed_child, Unrelated, _LightPid, OsPid} -> OsPid
+    after 5000 -> ct:fail(unrelated_child_not_started)
+    end,
+    ProcessesBefore = lists:sort(exec:which_children()),
+    TrapExitBefore = process_info(self(), trap_exit),
     ?assertEqual({error, command_timeout}, r3lfe_command:run(Script, [], 1500)),
-    PortsAfter = lists:sort(erlang:ports()),
-    ?assertEqual(PortsBefore, PortsAfter),
+    ?assertEqual(TrapExitBefore, process_info(self(), trap_exit)),
+    ProcessesAfter = lists:sort(exec:which_children()),
+    ?assertEqual(ProcessesBefore, ProcessesAfter),
+    ?assert(lists:member(OtherOsPid, ProcessesAfter)),
     {ok, PidText} = file:read_file(PidFile),
-    ?assertNot(pid_alive(binary_to_list(PidText))),
-    ?assertNot(filelib:is_file(Marker)),
+    ChildPid = list_to_integer(string:trim(binary_to_list(PidText))),
+    ?assertNot(pid_alive(integer_to_list(ChildPid))),
+    ?assertEqual(undefined, exec:pid(ChildPid)),
+    ?assert(is_process_alive(Unrelated)),
+    Unrelated ! cleanup,
+    receive {unrelated_managed_child_cleaned, Unrelated} -> ok
+    after 5000 -> ct:fail(unrelated_child_cleanup_failed)
+    end,
     ok.
 
 command_runner_output_resets_timeout(Config) ->
@@ -270,6 +346,122 @@ command_runner_output_resets_timeout(Config) ->
     ?assertEqual(ok, Result),
     ?assert(string:find(Output, "steady-stdout") =/= nomatch),
     ?assert(string:find(Output, "steady-stderr") =/= nomatch),
+    ok.
+
+command_runner_closed_output_device_cleans_child(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Script = filename:join(TestDir, "closed-device child.sh"),
+    PidFile = filename:join(TestDir, "closed-device child.pid"),
+    DevicePath = filename:join(TestDir, "closed-device.log"),
+    ok = write_executable(Script, [
+        "#!/bin/sh\n",
+        "echo $$ > '", PidFile, "'\n",
+        "echo output-before-block\n",
+        "exec /bin/sleep 30\n"
+    ]),
+    {ok, Device} = file:open(DevicePath, [write]),
+    Parent = self(),
+    Worker = spawn(fun() ->
+        group_leader(Device, self()),
+        Parent ! {worker_has_closed_device, self()},
+        receive close_now -> ok end,
+        ok = file:close(Device),
+        Result = r3lfe_command:run(Script, [], infinity),
+        Parent ! {closed_device_result, self(), Result},
+        receive stay_alive -> ok end
+    end),
+    receive {worker_has_closed_device, Worker} -> ok after 1000 -> ct:fail(worker_not_ready) end,
+    Worker ! close_now,
+    receive {closed_device_result, Worker, Result} ->
+        ?assertMatch({error, {command_output_failed, terminated}}, Result)
+    after 5000 ->
+        ct:fail(closed_device_run_did_not_return)
+    end,
+    {ok, PidText} = file:read_file(PidFile),
+    ChildPid = list_to_integer(string:trim(binary_to_list(PidText))),
+    ?assertNot(pid_alive(integer_to_list(ChildPid))),
+    ?assertEqual(undefined, exec:pid(ChildPid)),
+    ?assert(is_process_alive(Worker)),
+    Worker ! stay_alive,
+    ok.
+
+command_runner_preserves_call_cwd_and_environment(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Script = filename:join(TestDir, "context fixture.sh"),
+    FirstDir = filename:join(TestDir, "context one"),
+    SecondDir = filename:join(TestDir, "context two"),
+    EnvName = "ARC03_S02_CALL_CONTEXT",
+    PreviousEnv = os:getenv(EnvName),
+    {ok, OriginalCwd} = file:get_cwd(),
+    ok = file:make_dir(FirstDir),
+    ok = file:make_dir(SecondDir),
+    ok = write_executable(Script, "#!/bin/sh\nprintf '%s\\n' \"$PWD\"\nprintf '%s\\n' \"$ARC03_S02_CALL_CONTEXT\"\n"),
+    try
+        lists:foreach(fun({Dir, Value}) ->
+            ok = file:set_cwd(Dir),
+            true = os:putenv(EnvName, Value),
+            TrapExitBefore = process_info(self(), trap_exit),
+            ct:capture_start(),
+            Result = r3lfe_command:run(Script, [], infinity),
+            Output = lists:flatten(ct:capture_get()),
+            ct:capture_stop(),
+            ?assertEqual(ok, Result),
+            ?assert(string:find(Output, Dir) =/= nomatch),
+            ?assert(string:find(Output, Value) =/= nomatch),
+            ?assertEqual(TrapExitBefore, process_info(self(), trap_exit))
+        end, [{FirstDir, "first-owned-value"}, {SecondDir, "second-owned-value"}])
+    after
+        ok = file:set_cwd(OriginalCwd),
+        case PreviousEnv of
+            false -> true = os:unsetenv(EnvName);
+            Value -> true = os:putenv(EnvName, Value)
+        end
+    end,
+    ok.
+
+command_runner_normal_exit_preserves_detached_child(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Script = filename:join(TestDir, "detached child.sh"),
+    PidFile = filename:join(TestDir, "detached child.pid"),
+    StopFile = filename:join(TestDir, "detached child.stop"),
+    ok = write_executable(Script, [
+        "#!/bin/sh\n",
+        "( count=0; while [ ! -e '", StopFile, "' ] && [ $count -lt 50 ]; do\n",
+        "  /bin/sleep 0.1\n",
+        "  count=$((count + 1))\n",
+        "done ) </dev/null >/dev/null 2>&1 &\n",
+        "child=$!\n",
+        "echo $child > '", PidFile, "'\n",
+        "exit 0\n"
+    ]),
+    ?assertEqual(ok, r3lfe_command:run(Script, [], infinity)),
+    {ok, PidText} = file:read_file(PidFile),
+    ChildPid = list_to_integer(string:trim(binary_to_list(PidText))),
+    try
+        ?assert(pid_alive(integer_to_list(ChildPid)))
+    after
+        ok = file:write_file(StopFile, <<"stop">>),
+        ?assert(wait_for_pid_exit(integer_to_list(ChildPid), 2000))
+    end,
+    ?assertNot(pid_alive(integer_to_list(ChildPid))),
+    ok.
+
+command_runner_caller_disconnect_cleans_child(Config) ->
+    TestDir = ?config(test_dir, Config),
+    Script = filename:join(TestDir, "caller disconnect child.sh"),
+    PidFile = filename:join(TestDir, "caller disconnect child.pid"),
+    ok = write_executable(Script, [
+        "#!/bin/sh\n",
+        "echo $$ > '", PidFile, "'\n",
+        "echo caller-disconnect-ready\n",
+        "exec /bin/sleep 5\n"
+    ]),
+    Caller = spawn(fun() -> r3lfe_command:run(Script, [], infinity) end),
+    {ok, PidText} = wait_for_file(PidFile, 5000),
+    ChildPid = list_to_integer(string:trim(binary_to_list(PidText))),
+    exit(Caller, kill),
+    ?assert(wait_for_pid_exit(integer_to_list(ChildPid), 5000)),
+    ?assertEqual(undefined, exec:pid(ChildPid)),
     ok.
 
 run_escript_provider_reports_failure(Config) ->
@@ -347,6 +539,35 @@ format_error_generic(_Config) ->
 write_executable(Path, Content) ->
     ok = test_utils:write_file(Path, Content),
     file:change_mode(Path, 8#755).
+
+wait_for_pid_exit(Pid, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_pid_exit_until(Pid, Deadline).
+
+wait_for_file(Path, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_file_until(Path, Deadline).
+
+wait_for_file_until(Path, Deadline) ->
+    case file:read_file(Path) of
+        {ok, Contents} -> {ok, Contents};
+        {error, enoent} ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(50), wait_for_file_until(Path, Deadline);
+                false -> {error, timeout}
+            end;
+        Error -> Error
+    end.
+
+wait_for_pid_exit_until(Pid, Deadline) ->
+    case pid_alive(Pid) of
+        false -> true;
+        true ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(50), wait_for_pid_exit_until(Pid, Deadline);
+                false -> false
+            end
+    end.
 
 pid_alive(Pid) ->
     Port = open_port({spawn_executable, "/bin/kill"},
