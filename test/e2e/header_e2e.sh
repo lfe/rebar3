@@ -312,9 +312,10 @@ ESCRIPT
 run_compile_success() {
     local dir="$1" app="$2" module="$3" label="$4" expected="$5" choice="$6" min_workers="$7"
     run_rebar "$dir" "$label" compile
-    report_workers "$label" "$LOG"
+    COMPILE_LOG="$LOG"
+    report_workers "$label" "$COMPILE_LOG"
     local count
-    count="$(worker_count "$LOG")"
+    count="$(worker_count "$COMPILE_LOG")"
     if [ "$min_workers" -eq 0 ]; then
         [ "$count" -eq 0 ] || fail "$label selected $count app workers, expected no-op"
     else
@@ -338,7 +339,7 @@ exercise_early() {
         assert-pin "$dir/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
     capture_snapshot "$main" "$dir/main.snapshot"
     run_compile_success "$dir" "$app" "$module" "$mode-early-cold" 42 3 1
-    local cold_log="$LOG" source_log="$RUN_ROOT/logs/$mode-early-cold-required-sources.txt"
+    local cold_log="$COMPILE_LOG" source_log="$RUN_ROOT/logs/$mode-early-cold-required-sources.txt"
     worker_lines "$cold_log" > "$source_log"
     grep -Fq "Compiling src/$relative" "$source_log" || fail "$mode early cold population omitted importer"
     grep -Fq "Compiling src/unrelated.lfe" "$source_log" || fail "$mode early cold population omitted unrelated flat module"
@@ -371,7 +372,7 @@ exercise_matrix() {
         assert-pin "$dir/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
     capture_snapshot "$main" "$dir/main.snapshot"
     run_compile_success "$dir" "$app" "$module" "$mode-cold" 42 3 1
-    local cold_log="$LOG" source_log="$RUN_ROOT/logs/$mode-cold-required-sources.txt"
+    local cold_log="$COMPILE_LOG" source_log="$RUN_ROOT/logs/$mode-cold-required-sources.txt"
     worker_lines "$cold_log" > "$source_log"
     grep -Fq "Compiling src/$relative" "$source_log" || fail "$mode cold worker population omitted importer"
     grep -Fq "Compiling src/unrelated.lfe" "$source_log" || fail "$mode cold population omitted flat unrelated module"
