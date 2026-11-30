@@ -15,6 +15,7 @@
     has_rlwrap_returns_boolean/1,
     shell_quote_escapes_single_quotes/1,
     shell_quote_handles_no_quotes/1,
+    shell_quote_handles_empty_argument/1,
     get_history_file_default_location/1,
     get_history_file_custom_location/1,
     get_history_file_expands_tilde/1,
@@ -22,7 +23,6 @@
     should_use_rlwrap_default_true/1,
     should_use_rlwrap_respects_config/1,
     should_use_rlwrap_respects_no_rlwrap_flag/1,
-    build_rlwrap_command_generates_valid_string/1,
     expand_home_with_tilde_slash/1,
     expand_home_without_tilde/1
 ]).
@@ -36,6 +36,7 @@ all() ->
         has_rlwrap_returns_boolean,
         shell_quote_escapes_single_quotes,
         shell_quote_handles_no_quotes,
+        shell_quote_handles_empty_argument,
         get_history_file_default_location,
         get_history_file_custom_location,
         get_history_file_expands_tilde,
@@ -43,7 +44,6 @@ all() ->
         should_use_rlwrap_default_true,
         should_use_rlwrap_respects_config,
         should_use_rlwrap_respects_no_rlwrap_flag,
-        build_rlwrap_command_generates_valid_string,
         expand_home_with_tilde_slash,
         expand_home_without_tilde
     ].
@@ -77,6 +77,10 @@ shell_quote_handles_no_quotes(_Config) ->
     Expected = "'hello world'",
     Result = r3lfe_rlwrap:shell_quote(Input),
     ?assertEqual(Expected, Result),
+    ok.
+
+shell_quote_handles_empty_argument(_Config) ->
+    ?assertEqual("''", r3lfe_rlwrap:shell_quote("")),
     ok.
 
 get_history_file_default_location(_Config) ->
@@ -133,21 +137,6 @@ should_use_rlwrap_respects_no_rlwrap_flag(_Config) ->
     Result = r3lfe_rlwrap:should_use_rlwrap(Opts),
 
     ?assertEqual(false, Result),
-    ok.
-
-build_rlwrap_command_generates_valid_string(_Config) ->
-    %% Mock state - we just need something that won't crash
-    State = rebar_state:new(),
-    Opts = #{},
-
-    Result = r3lfe_rlwrap:build_rlwrap_command(State, Opts),
-
-    %% Should start with "rlwrap"
-    ?assert(string:str(Result, "rlwrap") =:= 1),
-    %% Should contain rebar3
-    ?assert(string:str(Result, "rebar3") > 0),
-    %% Should contain the active flag
-    ?assert(string:str(Result, "--rlwrap-active") > 0),
     ok.
 
 expand_home_with_tilde_slash(_Config) ->

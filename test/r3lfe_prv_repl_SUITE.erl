@@ -27,6 +27,7 @@
     merge_repl_opts_empty/1,
     build_banner_generates_output/1,
     repl_provider_registers/1,
+    repl_provider_parses_rlwrap_flags_and_values/1,
     format_error_app_start_failed/1,
     format_error_generic/1
 ]).
@@ -50,6 +51,7 @@ all() ->
         merge_repl_opts_empty,
         build_banner_generates_output,
         repl_provider_registers,
+        repl_provider_parses_rlwrap_flags_and_values,
         format_error_app_start_failed,
         format_error_generic
     ].
@@ -240,6 +242,28 @@ repl_provider_registers(_Config) ->
     Providers = rebar_state:providers(State1),
     ?assert(length(Providers) > 0),
 
+    ok.
+
+repl_provider_parses_rlwrap_flags_and_values(_Config) ->
+    State = rebar_state:new(),
+    {ok, State1} = r3lfe_prv_repl:init(State),
+    Provider = providers:get_provider(
+        repl, rebar_state:providers(State1), lfe
+    ),
+    Opts = providers:opts(Provider),
+
+    {ok, {NoRlwrap, []}} = getopt:parse(Opts, ["--no-rlwrap"]),
+    ?assertEqual([{no_rlwrap, true}], NoRlwrap),
+    {ok, {Active, []}} = getopt:parse(Opts, ["--rlwrap-active"]),
+    ?assertEqual([{rlwrap_active, true}], Active),
+    {ok, {PromptFlags, []}} = getopt:parse(
+        Opts,
+        ["--prompt", "--rlwrap-active", "--script", "--no-rlwrap"]
+    ),
+    ?assertEqual(
+        [{prompt, "--rlwrap-active"}, {script, "--no-rlwrap"}],
+        PromptFlags
+    ),
     ok.
 
 format_error_app_start_failed(_Config) ->

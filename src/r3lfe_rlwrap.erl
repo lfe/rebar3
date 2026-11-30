@@ -17,7 +17,7 @@
 
 -include("r3lfe.hrl").
 
--define(RLWRAP_ACTIVE_FLAG, "--rlwrap-active").
+-define(RLWRAP_ACTIVE_ENV, "REBAR3_LFE_RLWRAP_ACTIVE").
 
 %%====================================================================
 %% rlwrap Integration Functions
@@ -35,7 +35,14 @@ should_use_rlwrap(Opts) ->
 
 -spec is_under_rlwrap() -> boolean().
 is_under_rlwrap() ->
-    %% Method 1: Check for RLWRAP_COMMAND environment variable
+    case os:getenv(?RLWRAP_ACTIVE_ENV) of
+        "1" -> true;
+        _ -> is_under_legacy_rlwrap()
+    end.
+
+-spec is_under_legacy_rlwrap() -> boolean().
+is_under_legacy_rlwrap() ->
+    %% Preserve the historical RLWRAP_COMMAND and parent-process checks.
     case os:getenv("RLWRAP_COMMAND") of
         false ->
             %% Method 2: Check parent process (Unix only)
@@ -102,27 +109,20 @@ trampoline_via_rlwrap(State, Opts) ->
 
     ?DEBUG("Executing: ~s", [RlwrapCmd]),
 
-    %% Write a small shell script that will exec rlwrap
-    %% This ensures rlwrap replaces the shell process and gets the TTY
-    ScriptPath = "/tmp/rebar3_lfe_rlwrap_" ++ os:getpid() ++ ".sh",
-    %% Delete the script file before exec (it's already loaded into memory)
-    Script = "#!/bin/sh\nrm -f " ++ ScriptPath ++ "\nexec " ++ RlwrapCmd ++ "\n",
-
-    ok = file:write_file(ScriptPath, Script),
-    ok = file:change_mode(ScriptPath, 8#755),
-
-    ?DEBUG("Running script: ~s", [ScriptPath]),
-
-    %% Execute the script using open_port with nouse_stdio
-    %% This allows the child process to inherit stdin/stdout/stderr
-    %% and interact directly with the terminal
+    %% Let the shell replace itself with rlwrap. The marker belongs only to
+    %% this child process tree; the caller's environment and argv stay intact.
+    ShellCommand = "exec " ++ RlwrapCmd,
     Port = erlang:open_port(
-        {spawn, ScriptPath},
-        [nouse_stdio, exit_status]
+        {spawn_executable, "/bin/sh"},
+        [
+            nouse_stdio,
+            exit_status,
+            {args, ["-c", ShellCommand]},
+            {env, [{?RLWRAP_ACTIVE_ENV, "1"}]}
+        ]
     ),
 
-    %% Wait for the script to complete
-    %% The port will exit when rlwrap/rebar3 exits
+    %% Wait for the wrapper/REPL and preserve its actual exit status.
     receive
         {Port, {exit_status, Status}} ->
             erlang:halt(Status)
@@ -130,124 +130,78 @@ trampoline_via_rlwrap(State, Opts) ->
 
 -spec get_rebar3_command() -> string().
 get_rebar3_command() ->
-    %% Get the original command that was used to invoke rebar3
-    %% We need to be careful here - init:get_plain_arguments() returns
-    %% all arguments, including Erlang VM args, not just rebar3 command args
-    Args = init:get_plain_arguments(),
+    {_ScriptName, ScriptPath, AppArgs} = current_escript_invocation(),
+    shell_join([ScriptPath | AppArgs]).
 
-    ?DEBUG("All init args: ~p", [Args]),
-
-    %% Find rebar3 executable
-    Rebar3 = case os:find_executable("rebar3") of
-        false ->
-            %% Fallback: check common locations
-            case filelib:is_file("./rebar3") of
-                true -> "./rebar3";
-                false -> "rebar3"  % Hope it's in PATH
+-spec current_escript_invocation() -> {string(), string(), [string()]}.
+current_escript_invocation() ->
+    case init:get_plain_arguments() of
+        [FirstArg | AppArgs] ->
+            ScriptName = escript:script_name(),
+            case ScriptName of
+                FirstArg when FirstArg =/= [] ->
+                    {ScriptName, resolve_escript_path(ScriptName), AppArgs};
+                _ -> erlang:error({invalid_escript_invocation, ScriptName, FirstArg})
             end;
-        Path ->
-            Path
-    end,
+        [] ->
+            erlang:error({invalid_escript_invocation, missing_script_name})
+    end.
 
-    %% Filter out Erlang VM arguments and flags we don't want
-    %% Keep only arguments that look like rebar3 commands and their options
-    FilteredArgs = lists:filter(
-        fun(?RLWRAP_ACTIVE_FLAG) -> false;
-           ("--no-rlwrap") -> false;
-           ("-extra" ++ _) -> false;  % Erlang VM arg
-           ("-noshell") -> false;      % Erlang VM arg
-           ("-noinput") -> false;      % Erlang VM arg
-           ("+sbtu") -> false;         % Erlang VM arg
-           ("+sbwt") -> false;         % Erlang VM arg
-           ([C|_]) when C >= $0, C =< $9 -> false;  % Numeric args (like "1")
-           (Arg) ->
-               %% Keep arguments that start with - or are words
-               case Arg of
-                   "-" ++ _ -> true;  % Keep flags
-                   _ ->
-                       %% Keep if it's a word (lfe, repl, compile, etc.)
-                       not lists:any(fun(Ch) -> Ch >= $0 andalso Ch =< $9 end, Arg)
-                           orelse lists:member(Arg, ["lfe", "repl", "compile", "test"])
-               end
-        end,
-        Args
-    ),
+%% Resolve the lexical escript head without re-running PATH lookup after a
+%% rebar invocation has had an opportunity to change its working directory.
+-spec resolve_escript_path(string()) -> string().
+resolve_escript_path(ScriptName) ->
+    case filename:pathtype(ScriptName) of
+        absolute ->
+            require_escript_file(ScriptName, ScriptName);
+        relative ->
+            case code:is_loaded(rebar3) of
+                false ->
+                    require_escript_file(
+                        ScriptName,
+                        filename:absname(ScriptName)
+                    );
+                {file, LoadedModule} when is_list(LoadedModule) ->
+                    resolve_loaded_rebar_archive(ScriptName, LoadedModule);
+                Loaded ->
+                    erlang:error({unsupported_loaded_rebar3, ScriptName, Loaded})
+            end
+    end.
 
-    ?DEBUG("Filtered args: ~p", [FilteredArgs]),
+-spec resolve_loaded_rebar_archive(string(), string()) -> string().
+resolve_loaded_rebar_archive(ScriptName, LoadedModule) ->
+    Suffix = ["rebar", "ebin", "rebar3.beam"],
+    Parts = filename:split(LoadedModule),
+    SuffixLength = length(Suffix),
+    case length(Parts) > SuffixLength andalso
+        lists:nthtail(length(Parts) - SuffixLength, Parts) =:= Suffix of
+        true ->
+            ArchiveParts = lists:sublist(Parts, length(Parts) - SuffixLength),
+            ArchivePath = filename:join(ArchiveParts),
+            case filename:pathtype(LoadedModule) =:= absolute andalso
+                filelib:is_regular(ArchivePath) andalso
+                filename:basename(ArchivePath) =:= filename:basename(ScriptName) of
+                true -> ArchivePath;
+                false -> erlang:error(
+                    {unsupported_loaded_rebar3_archive, ScriptName, LoadedModule}
+                )
+            end;
+        false -> erlang:error(
+            {unsupported_loaded_rebar3_archive, ScriptName, LoadedModule}
+        )
+    end.
 
-    %% Build command: rebar3 lfe repl --rlwrap-active [original args]
-    %% Find where "lfe" and "repl" are in the args
-    case {lists:member("lfe", FilteredArgs), lists:member("repl", FilteredArgs)} of
-        {true, true} ->
-            %% Args already contain lfe and repl, just add our flag
-            string:join([Rebar3 | FilteredArgs] ++ [?RLWRAP_ACTIVE_FLAG], " ");
-        _ ->
-            %% Need to add lfe repl
-            string:join([Rebar3, "lfe", "repl", ?RLWRAP_ACTIVE_FLAG | FilteredArgs], " ")
+-spec require_escript_file(string(), string()) -> string().
+require_escript_file(ScriptName, ScriptPath) ->
+    case filename:pathtype(ScriptPath) =:= absolute andalso
+        filelib:is_regular(ScriptPath) of
+        true -> ScriptPath;
+        false -> erlang:error({escript_not_found, ScriptName, ScriptPath})
     end.
 
 %%====================================================================
 %% rlwrap Command Builder
 %%====================================================================
-
-%% Kept for potential future use with spawn_executable
-%% Currently unused because rlwrap needs TTY access which requires shell
--ifdef(UNUSED).
--spec build_rlwrap_args(rebar_state:t(), map()) -> {string(), [string()]}.
-build_rlwrap_args(_State, Opts) ->
-    %% Get configuration
-    HistoryFile = get_history_file(Opts),
-    CompletionFiles = get_completion_files(Opts),
-    BreakChars = maps:get(break_chars, Opts, "(){}[]"),
-    PromptColor = maps:get(prompt_color, Opts, "1;32"),  % Bright green
-
-    %% Find rlwrap executable
-    RlwrapExe = case os:find_executable("rlwrap") of
-        false -> "rlwrap";  % Hope it's in PATH
-        RlwrapPath -> RlwrapPath
-    end,
-
-    %% Build rlwrap arguments as a list (no quoting needed!)
-    %% Note: The -p flag requires its argument to be attached (e.g., -p1;32)
-    %% as per rlwrap documentation
-    BaseArgs = [
-        "-b", BreakChars,
-        "-H", HistoryFile,
-        "-p" ++ PromptColor,  % Attach color code to flag
-        "-c",  % Filename completion
-        "-r",  % Remember multi-line commands
-        "-s", "10000"  % History size
-    ],
-
-    %% Add completion files that exist
-    CompletionArgs = lists:flatmap(
-        fun(File) ->
-            case filelib:is_file(File) of
-                true -> ["-f", File];
-                false ->
-                    ?DEBUG("Completion file not found: ~s", [File]),
-                    []
-            end
-        end,
-        CompletionFiles
-    ),
-
-    %% Get the rebar3 command parts
-    Rebar3 = case os:find_executable("rebar3") of
-        false ->
-            case filelib:is_file("./rebar3") of
-                true -> "./rebar3";
-                false -> "rebar3"
-            end;
-        Path ->
-            Path
-    end,
-
-    %% Build complete argument list
-    AllArgs = BaseArgs ++ CompletionArgs ++ [Rebar3, "lfe", "repl", ?RLWRAP_ACTIVE_FLAG],
-
-    {RlwrapExe, AllArgs}.
--endif.
 
 %% Build rlwrap command as shell command string
 -spec build_rlwrap_command(rebar_state:t(), map()) -> string().
@@ -262,26 +216,22 @@ build_rlwrap_command(_State, Opts) ->
     %% If rlwrap is being strict, we may need to test without -p flag
     _PromptColor = maps:get(prompt_color, Opts, "1;32"),  % Bright green
 
-    %% Build rlwrap flags for shell command
-    %% The -p flag requires its argument attached (e.g., -p1;32)
-    %% Temporarily disable -p to test if everything else works
+    %% Build the rlwrap argv first; quote each element only at serialization.
     BaseFlags = [
-        "-b", shell_quote(BreakChars),
-        "-H", shell_quote(HistoryFile),
-        %% Skip -p for now to test basic functionality
-        %% "-p" ++ PromptColor,  % Attach directly to avoid semicolon issues
-        "-c",  % Filename completion
-        "-r",  % Remember multi-line commands
-        "-s", "10000",  % History size
-        "--always-readline",  % Required for REPLs that use character-at-a-time input
-        "-n"  % No warnings (silences the "appears to do nothing" warning)
+        "-b", BreakChars,
+        "-H", HistoryFile,
+        "-c",
+        "-r",
+        "-s", "10000",
+        "--always-readline",
+        "-n"
     ],
 
     %% Add completion files that exist
     CompletionFlags = lists:flatmap(
         fun(File) ->
             case filelib:is_file(File) of
-                true -> ["-f", shell_quote(File)];
+                true -> ["-f", File];
                 false ->
                     ?DEBUG("Completion file not found: ~s", [File]),
                     []
@@ -290,18 +240,12 @@ build_rlwrap_command(_State, Opts) ->
         CompletionFiles
     ),
 
-    RlwrapFlags = BaseFlags ++ CompletionFlags,
-
-    %% Get the rebar3 command to wrap
-    Rebar3Cmd = get_rebar3_command(),
-
-    %% Combine everything
-    lists:flatten([
-        "rlwrap ",
-        string:join(RlwrapFlags, " "),
-        " ",
-        Rebar3Cmd
-    ]).
+    RlwrapExe = case os:find_executable("rlwrap") of
+        false -> erlang:error(rlwrap_not_found);
+        Path -> Path
+    end,
+    {_ScriptName, ScriptPath, AppArgs} = current_escript_invocation(),
+    shell_join([RlwrapExe | BaseFlags ++ CompletionFlags ++ [ScriptPath | AppArgs]]).
 
 -spec get_history_file(map()) -> file:filename_all().
 get_history_file(Opts) ->
@@ -342,6 +286,10 @@ shell_quote(Str) ->
     %% Escape single quotes by replacing ' with '\''
     Escaped = re:replace(Str, "'", "'\\\\''", [global, {return, list}]),
     "'" ++ Escaped ++ "'".
+
+-spec shell_join([string()]) -> string().
+shell_join(Args) ->
+    string:join([shell_quote(Arg) || Arg <- Args], " ").
 
 -spec expand_home(string()) -> string().
 expand_home("~/" ++ Rest) ->
