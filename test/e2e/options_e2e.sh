@@ -425,4 +425,39 @@ run_rebar "$TRANSFORM" transform-fixed-noop compile
 [ "$(count_workers "$COMPILE_LOG")" -eq 0 ] && [ "$transform_fixed" = "$(beam_state "$TRANSFORM_BEAM")" ]
 printf 'PASS repeated failed transforms preserve old beam and publish only successful fingerprint\n'
 
+# Per-app effective options in one umbrella must not invalidate sibling products.
+UMBRELLA="$ROOT/consumers/per-app-umbrella"
+mkdir -p "$UMBRELLA/apps/app_a/src" "$UMBRELLA/apps/app_a/include" "$UMBRELLA/apps/app_a/priv" \
+    "$UMBRELLA/apps/app_b/src" "$UMBRELLA/apps/app_b/include" "$UMBRELLA/apps/app_b/priv"
+cat > "$UMBRELLA/rebar.config" <<CONFIG
+{project_app_dirs, ["apps/*"]}.
+{plugins, [{rebar3_lfe, {git, "$URL", {ref, "$SHA"}}}]}.
+{deps, [{lfe, "2.2.2"}]}.
+{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}.
+CONFIG
+for app in app_a app_b; do
+    cat > "$UMBRELLA/apps/$app/src/$app.app.src" <<APP
+{application, $app, [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
+APP
+    cat > "$UMBRELLA/apps/$app/src/main.lfe" <<'LFE'
+(defmodule main (export (value 0)))
+(defun value () 42)
+LFE
+done
+printf '%s\n' '{lfe_opts, [debug_info]}.' > "$UMBRELLA/apps/app_a/rebar.config"
+printf '%s\n' '{lfe_opts, [debug_info]}.' > "$UMBRELLA/apps/app_b/rebar.config"
+run_rebar "$UMBRELLA" umbrella-cold compile
+APP_A_BEAM="$UMBRELLA/_build/default/lib/app_a/ebin/main.beam"
+APP_B_BEAM="$UMBRELLA/_build/default/lib/app_b/ebin/main.beam"
+[ -f "$APP_A_BEAM" ] && [ -f "$APP_B_BEAM"]
+debug_oracle "$APP_A_BEAM" main yes; debug_oracle "$APP_B_BEAM" main yes
+app_b_before="$(beam_state "$APP_B_BEAM")"
+printf '%s\n' '{lfe_opts, [no_debug_info]}.' > "$UMBRELLA/apps/app_a/rebar.config"
+run_rebar "$UMBRELLA" umbrella-one-app-option-change compile
+[ "$(count_workers "$COMPILE_LOG")" -eq 1 ]
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+debug_oracle "$APP_A_BEAM" main no; debug_oracle "$APP_B_BEAM" main yes
+[ "$app_b_before" = "$(beam_state "$APP_B_BEAM")" ]
+printf 'PASS umbrella per-app option change rebuilds only selected application\n'
+
 printf 'PASS option invalidation full maintained E2E matrix\nPIN %s\nROOT %s\n' "$SHA" "$ROOT"
