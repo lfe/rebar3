@@ -124,8 +124,13 @@ dependencies(Source, _SourceDir, _IncludeDirs, AppInfo) ->
 needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
     ?DEBUG("Checking which files need compilation...", []),
 
-    %% Get first files that must be compiled before others
-    FirstFiles = r3lfe_config:get_first_files(AppInfo),
+    %% Resolve configured first-file entries against the complete set of
+    %% discovered originals before incremental freshness filters it.
+    SourceTags = r3lfe_config:source_tags(AppInfo, FoundFiles),
+    FirstFiles = case r3lfe_config:resolve_first_files(AppInfo, SourceTags) of
+        {ok, Resolved} -> Resolved;
+        {error, Reason} -> erlang:error({first_file_resolution, Reason})
+    end,
 
     CacheRoot = rebar_app_info:out_dir(AppInfo),
     Closures = [{Source, closure_for_app(Source, AppInfo)} || Source <- FoundFiles],
@@ -157,10 +162,8 @@ needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
     ?DEBUG("Files needing compilation: ~p", [length(NeededFiles)]),
 
     %% Separate first files from regular files
-    {FirstNeeded, RestNeeded} = lists:partition(
-        fun(File) -> lists:member(File, FirstFiles) end,
-        NeededFiles
-    ),
+    FirstNeeded = [File || File <- FirstFiles, lists:member(File, NeededFiles)],
+    RestNeeded = [File || File <- NeededFiles, not lists:member(File, FirstFiles)],
 
     %% Return format: {{Sequential, Opts}, {{Sequential, Parallel}, Opts}}
     %% FirstNeeded must be compiled sequentially first

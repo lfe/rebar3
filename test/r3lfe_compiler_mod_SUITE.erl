@@ -456,7 +456,7 @@ needed_files_with_first_files(Config) ->
     %% Create AppInfo with first_files config
     {ok, AppInfo} = rebar_app_info:new(test_app, "0.1.0", AppDir),
     Opts = rebar_app_info:opts(AppInfo),
-    Opts1 = rebar_opts:set(Opts, lfe_first_files, ["first.lfe"]),
+    Opts1 = rebar_opts:set(Opts, lfe_first_files, ["second.lfe", "first.lfe"]),
     AppInfo1 = rebar_app_info:opts(AppInfo, Opts1),
 
     OutMappings = [{".beam", EbinDir}],
@@ -465,8 +465,8 @@ needed_files_with_first_files(Config) ->
     {{FirstNeeded, _}, {{_Sequential, _Parallel}, _}} =
         r3lfe_compiler_mod:needed_files(G, [File1, File2], OutMappings, AppInfo1),
 
-    %% first.lfe should be in FirstNeeded
-    ?assert(lists:member(File1, FirstNeeded) orelse FirstNeeded =:= []),
+    %% Configured order wins over discovery order for selected first files.
+    ?assertEqual([File2, File1], FirstNeeded),
 
     digraph:delete(G),
     ok.

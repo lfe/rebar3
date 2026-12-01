@@ -231,6 +231,12 @@ Compile certain files before others:
 ]}.
 ```
 
+The listed files compile in this order before the remaining changed sources.
+Entries may name a source by its path relative to the application directory or
+by its logical path relative to a configured source directory. Missing entries
+and logical paths that identify more than one source are reported before any
+LFE source worker runs.
+
 ### Source Directories
 
 ```erlang

@@ -44,6 +44,8 @@
     is_verbose_with_undefined_opts/1,
     get_lfe_opts_with_undefined_opts/1,
     get_first_files_empty/1,
+    resolve_first_files_orders_original_sources/1,
+    resolve_first_files_rejects_ambiguous_and_missing/1,
     normalize_src_dirs_with_duplicates/1
 ]).
 
@@ -83,6 +85,8 @@ all() ->
         is_verbose_with_undefined_opts,
         get_lfe_opts_with_undefined_opts,
         get_first_files_empty,
+        resolve_first_files_orders_original_sources,
+        resolve_first_files_rejects_ambiguous_and_missing,
         normalize_src_dirs_with_duplicates
     ].
 
@@ -631,6 +635,42 @@ get_first_files_empty(_Config) ->
     %% Should return empty list
     ?assertEqual([], FirstFiles),
 
+    ok.
+
+resolve_first_files_orders_original_sources(Config) ->
+    TestDir = ?config(test_dir, Config),
+    {ok, AppInfo} = rebar_app_info:new(test_app, "0.1.0", TestDir),
+    Src = filename:join(TestDir, "src"),
+    Left = filename:join(TestDir, "left"),
+    Right = filename:join(TestDir, "right"),
+    Z = filename:join(Src, "z.lfe"),
+    SharedLeft = filename:join(Left, "shared.lfe"),
+    SharedRight = filename:join(Right, "shared.lfe"),
+    Opts0 = rebar_app_info:opts(AppInfo),
+    Opts = rebar_opts:set(Opts0, lfe_first_files,
+        ["z.lfe", SharedRight, "left/shared.lfe", "src/z.lfe"]),
+    AppInfo1 = rebar_app_info:opts(AppInfo, Opts),
+    Tags = [{Z, Src}, {SharedLeft, Left}, {SharedRight, Right}],
+    ?assertEqual({ok, [Z, SharedRight, SharedLeft]},
+        r3lfe_config:resolve_first_files(AppInfo1, Tags)),
+    ok.
+
+resolve_first_files_rejects_ambiguous_and_missing(Config) ->
+    TestDir = ?config(test_dir, Config),
+    {ok, AppInfo} = rebar_app_info:new(test_app, "0.1.0", TestDir),
+    Left = filename:join(TestDir, "left/shared.lfe"),
+    Right = filename:join(TestDir, "right/shared.lfe"),
+    Opts0 = rebar_app_info:opts(AppInfo),
+    Ambiguous = rebar_app_info:opts(AppInfo,
+        rebar_opts:set(Opts0, lfe_first_files, ["shared.lfe"])),
+    ?assertMatch({error, {ambiguous_first_file, "shared.lfe", _}},
+        r3lfe_config:resolve_first_files(Ambiguous,
+            [{Left, filename:join(TestDir, "left")},
+             {Right, filename:join(TestDir, "right")}])) ,
+    Missing = rebar_app_info:opts(AppInfo,
+        rebar_opts:set(Opts0, lfe_first_files, ["missing.lfe"])),
+    ?assertEqual({error, {first_file_not_found, "missing.lfe"}},
+        r3lfe_config:resolve_first_files(Missing, [])),
     ok.
 
 normalize_src_dirs_with_duplicates(Config) ->

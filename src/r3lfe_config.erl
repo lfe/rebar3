@@ -7,6 +7,9 @@
     get_include_dirs/1,
     get_out_dir/1,
     get_first_files/1,
+    get_first_file_entries/1,
+    source_tags/2,
+    resolve_first_files/2,
     is_verbose/1,
     merge_opts/2
 ]).
@@ -79,10 +82,110 @@ get_out_dir(AppInfo) ->
 -spec get_first_files(rebar_app_info:t()) -> [file:filename()].
 get_first_files(AppInfo) ->
     AppDir = rebar_app_info:dir(AppInfo),
-    Opts = rebar_app_info:opts(AppInfo),
+    [filename:join(AppDir, File) || File <- get_first_file_entries(AppInfo)].
 
-    RelativeFiles = rebar_opts:get(Opts, lfe_first_files, []),
-    [filename:join(AppDir, File) || File <- RelativeFiles].
+%% @doc Get configured first-file entries without converting relative paths.
+%% Keeping the original spelling lets the resolver distinguish an
+%% AppDir-relative path from a source-root-relative logical filename.
+-spec get_first_file_entries(rebar_app_info:t()) -> [file:filename()].
+get_first_file_entries(AppInfo) ->
+    {Opts, _AppDir, Kind, Default, Profiles} = native_config(AppInfo),
+    case Opts of
+        undefined -> [];
+        _ ->
+            Entries = rebar_opts:get(Opts, lfe_first_files, []),
+            Replayed = apply_native_profiles(
+                Kind, AppInfo, Opts, Default, Profiles
+            ),
+            case rebar_opts:get(Replayed, lfe_first_files, []) =:= Entries of
+                false -> Entries;
+                true ->
+                    Shadow = apply_native_profiles(
+                        Kind, AppInfo,
+                        project_first_file_layers(Opts),
+                        project_first_file_layers(Default),
+                        Profiles
+                    ),
+                    rebar_opts:get(Shadow, erl_first_files, Entries)
+            end
+    end.
+
+%% @doc Resolve configured first-file entries to original source identities.
+%% Each source is paired with the configured source root that discovered it.
+-spec resolve_first_files(rebar_app_info:t(), [{file:filename(), file:filename()}]) ->
+    {ok, [file:filename()]} | {error, term()}.
+resolve_first_files(AppInfo, SourceTags) ->
+    Entries = get_first_file_entries(AppInfo),
+    case is_list(Entries) of
+        false -> {error, {invalid_first_files, Entries}};
+        true -> resolve_first_entries(Entries, AppInfo, SourceTags, [])
+    end.
+
+%% Pair each original source with every configured root that contains it.
+-spec source_tags(rebar_app_info:t(), [file:filename()]) ->
+    [{file:filename(), file:filename()}].
+source_tags(AppInfo, Sources) ->
+    AppDir = rebar_app_info:dir(AppInfo),
+    Roots = get_src_dirs(AppInfo),
+    [{SourcePath, Root}
+     || Source <- Sources,
+        SourcePath <- [case filename:pathtype(Source) of
+            absolute -> filename:absname(Source);
+            relative -> filename:absname(filename:join(AppDir, Source))
+        end],
+        Root <- Roots, source_alias(SourcePath, Root) =/= undefined].
+
+resolve_first_entries([], _AppInfo, _SourceTags, Resolved) ->
+    {ok, Resolved};
+resolve_first_entries([Entry | Rest], AppInfo, SourceTags, Resolved)
+  when is_list(Entry) ->
+    Matches = first_file_matches(Entry, AppInfo, SourceTags),
+    case lists:usort(Matches) of
+        [Source] ->
+            Next = case lists:member(Source, Resolved) of
+                true -> Resolved;
+                false -> Resolved ++ [Source]
+            end,
+            resolve_first_entries(Rest, AppInfo, SourceTags, Next);
+        [] -> {error, {first_file_not_found, Entry}};
+        Sources -> {error, {ambiguous_first_file, Entry, Sources}}
+    end;
+resolve_first_entries([Entry | _], _AppInfo, _SourceTags, _Resolved) ->
+    {error, {invalid_first_file, Entry}}.
+
+first_file_matches(Entry, AppInfo, SourceTags) ->
+    AppDir = rebar_app_info:dir(AppInfo),
+    Type = filename:pathtype(Entry),
+    Exact = case Type of
+        absolute -> normalized_matches(filename:absname(Entry), SourceTags);
+        relative -> normalized_matches(filename:absname(filename:join(AppDir, Entry)), SourceTags)
+    end,
+    case Exact of
+        [] when Type =:= relative ->
+            Alias = normalize_relative(Entry),
+            [Source || {Source, Root} <- SourceTags,
+                       source_alias(Source, Root) =:= Alias];
+        _ -> Exact
+    end.
+
+normalized_matches(Path, SourceTags) ->
+    [Source || {Source, _Root} <- SourceTags,
+               filename:absname(Source) =:= Path].
+
+source_alias(Source, Root) ->
+    SourceParts = filename:split(filename:absname(Source)),
+    RootParts = filename:split(filename:absname(Root)),
+    case relative_parts(RootParts, SourceParts) of
+        {ok, Parts} -> normalize_relative(filename:join(Parts));
+        error -> undefined
+    end.
+
+relative_parts([], Parts) -> {ok, Parts};
+relative_parts([Part | Root], [Part | Source]) -> relative_parts(Root, Source);
+relative_parts(_, _) -> error.
+
+normalize_relative(Path) ->
+    filename:join([Part || Part <- filename:split(Path), Part =/= "."]).
 
 %% @doc Check if verbose output is enabled for a native state or app info value.
 %% Unsupported values raise `badarg`.
@@ -185,6 +288,25 @@ project_lfe_layers(Opts) ->
         profiles,
         ProjectedProfiles
     ).
+
+project_first_file_layers(undefined) ->
+    undefined;
+project_first_file_layers(Opts) ->
+    ProjectedProfiles = [
+        {Profile, project_first_file_bag(Bag)}
+        || {Profile, Bag} <- rebar_opts:get(Opts, profiles, [])
+    ],
+    BaseFirst = rebar_opts:get(Opts, lfe_first_files, []),
+    rebar_opts:set(
+        rebar_opts:set(Opts, erl_first_files, BaseFirst),
+        profiles,
+        ProjectedProfiles
+    ).
+
+project_first_file_bag(Bag) ->
+    ProfileOpts = dict:from_list(Bag),
+    First = rebar_opts:get(ProfileOpts, lfe_first_files, []),
+    dict:to_list(rebar_opts:set(ProfileOpts, erl_first_files, First)).
 
 project_profile_bag(Bag) ->
     ProfileOpts = dict:from_list(Bag),

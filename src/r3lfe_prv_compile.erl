@@ -85,6 +85,8 @@ format_error({compilation_error, Reason}) ->
     lists:flatten(io_lib:format("Compilation failed: ~p", [Reason]));
 format_error({package_error, Reason}) ->
     lists:flatten(io_lib:format("Package preparation failed: ~p", [Reason]));
+format_error({first_file_error, Reason}) ->
+    lists:flatten(io_lib:format("Invalid lfe_first_files configuration: ~p", [Reason]));
 format_error(Reason) ->
     lists:flatten(io_lib:format("~p", [Reason])).
 
@@ -125,6 +127,16 @@ compile_app(AppInfo, State) ->
         SrcDirs
     ),
 
+    %% Resolve first files against the complete discovered source set before
+    %% package identity validation or any compile worker can run.
+    ResolvedFirstFiles = case r3lfe_config:resolve_first_files(
+        AppInfo, AllFilesWithSrcDirs
+    ) of
+        {ok, FirstFiles} -> FirstFiles;
+        {error, FirstFileReason} ->
+            throw({error, {first_file_error, FirstFileReason}})
+    end,
+
     case AllFilesWithSrcDirs of
         [] ->
             ?DEBUG("No LFE files found in ~ts", [AppName]),
@@ -154,7 +166,8 @@ compile_app(AppInfo, State) ->
                 true ->
                     %% Use manual compilation with package transformation
                     ?DEBUG("Found nested packages, using manual compilation", []),
-                    compile_with_packages(AllFilesWithSrcDirs, AppInfo, State);
+                    compile_with_packages(AllFilesWithSrcDirs, ResolvedFirstFiles,
+                                          AppInfo, State);
                 false ->
                     %% Use rebar3's incremental compilation infrastructure
                     ?DEBUG("No packages found, using rebar3 incremental compilation", []),
@@ -182,35 +195,21 @@ compile_with_rebar3(AppInfo) ->
 
 %% @doc Compile a mixed flat/nested project through the manual package flow.
 -spec compile_with_packages([{file:filename(), file:filename()}],
-                           rebar_app_info:t(), rebar_state:t()) -> ok.
-compile_with_packages(AllFilesWithSrcDirs, AppInfo, State) ->
-    compile_files(AllFilesWithSrcDirs, AppInfo, State).
+                           [file:filename()], rebar_app_info:t(), rebar_state:t()) -> ok.
+compile_with_packages(AllFilesWithSrcDirs, FirstFiles, AppInfo, State) ->
+    compile_files(AllFilesWithSrcDirs, FirstFiles, AppInfo, State).
 
 -spec compile_files([{file:filename(), file:filename()}],
-                    rebar_app_info:t(), rebar_state:t()) -> ok.
-compile_files(AllFilesWithSrcDirs, AppInfo, State) ->
+                    [file:filename()], rebar_app_info:t(), rebar_state:t()) -> ok.
+compile_files(AllFilesWithSrcDirs, FirstFiles, AppInfo, State) ->
     %% Compile originals so source locations and relative includes stay intact.
     FilesToCompile = AllFilesWithSrcDirs,
 
-    %% Get first files
-    FirstFiles = r3lfe_config:get_first_files(AppInfo),
-
-    %% Separate first files from rest
-    {First, Rest} = lists:partition(
-        fun({File, SrcDir}) ->
-            %% Configured names use the logical package filename (for example,
-            %% macro.priority.lfe), while compilation keeps the original path.
-            LogicalName = r3lfe_package:calculate_module_name(File, SrcDir)
-                ++ ?LFE_SRC_EXTENSION,
-            lists:any(
-                fun(FirstFile) ->
-                    filename:basename(FirstFile) =:= LogicalName
-                end,
-                FirstFiles
-            )
-        end,
-        FilesToCompile
-    ),
+    %% Keep selected originals in the user's configured sequence.
+    First = [Pair || File <- FirstFiles, Pair <- FilesToCompile,
+                     element(1, Pair) =:= File],
+    Rest = [Pair || Pair = {File, _} <- FilesToCompile,
+                    not lists:member(File, FirstFiles)],
 
     %% Compile in order: first files, then rest
     OrderedFiles = First ++ Rest,
