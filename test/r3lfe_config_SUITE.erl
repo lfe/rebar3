@@ -44,6 +44,7 @@
     is_verbose_with_undefined_opts/1,
     get_lfe_opts_with_undefined_opts/1,
     get_first_files_empty/1,
+    root_first_file_base_survives_profiles/1,
     resolve_first_files_orders_original_sources/1,
     resolve_first_files_rejects_ambiguous_and_missing/1,
     normalize_src_dirs_with_duplicates/1
@@ -85,6 +86,7 @@ all() ->
         is_verbose_with_undefined_opts,
         get_lfe_opts_with_undefined_opts,
         get_first_files_empty,
+        root_first_file_base_survives_profiles,
         resolve_first_files_orders_original_sources,
         resolve_first_files_rejects_ambiguous_and_missing,
         normalize_src_dirs_with_duplicates
@@ -635,6 +637,66 @@ get_first_files_empty(_Config) ->
     %% Should return empty list
     ?assertEqual([], FirstFiles),
 
+    ok.
+
+root_first_file_base_survives_profiles(Config) ->
+    TestDir = ?config(test_dir, Config),
+    State0 = rebar_state:new([
+        {root_dir, TestDir},
+        {lfe_first_files, ["y_root_base.lfe"]},
+        {profiles, [
+            {alpha, [{lfe_first_files, ["z_profile_first.lfe"]}]},
+            {beta, [{lfe_first_files, ["a_profile_second.lfe"]}]}
+        ]}
+    ]),
+    State1 = r3lfe_config:capture_root_first_file_base(State0),
+    RootDir = rebar_dir:root_dir(State1),
+    Snapshot = {ec_file:real_dir_path(RootDir), ["y_root_base.lfe"]},
+    ?assertEqual(Snapshot, rebar_opts:get(rebar_state:opts(State1),
+                                         r3lfe_root_first_files_base)),
+    ?assertEqual(Snapshot, rebar_opts:get(rebar_state:default(State1),
+                                         r3lfe_root_first_files_base)),
+    ?assertEqual(State1, r3lfe_config:capture_root_first_file_base(State1)),
+
+    Profiled = rebar_state:apply_profiles(State1, [default, alpha, beta]),
+    EffectiveOpts = rebar_state:opts(Profiled),
+    {ok, RootInfo0} = rebar_app_info:new(root_app, "0.1.0", TestDir),
+    RootInfo1 = rebar_app_info:opts(RootInfo0, EffectiveOpts),
+    %% Root discovery has already profile-applied State.opts into both
+    %% AppInfo dictionaries by the time the compiler asks for first files.
+    RootInfo2 = rebar_app_info:default(RootInfo1, EffectiveOpts),
+    RootInfo3 = rebar_app_info:profiles(
+        RootInfo2, rebar_state:current_profiles(Profiled)
+    ),
+    ?assertEqual(
+        ["y_root_base.lfe", "z_profile_first.lfe", "a_profile_second.lfe"],
+        r3lfe_config:get_first_file_entries(RootInfo3)
+    ),
+
+    %% A copied root marker does not replace the native default of a subapp.
+    SubDir = filename:join(TestDir, "sub_app"),
+    ok = filelib:ensure_dir(filename:join(SubDir, "dummy")),
+    SubOpts = rebar_opts:set(EffectiveOpts, lfe_first_files,
+                             ["subapp_native.lfe"]),
+    SubDefault = rebar_opts:set(EffectiveOpts, lfe_first_files,
+                                ["subapp_native.lfe"]),
+    {ok, SubInfo0} = rebar_app_info:new(sub_app, "0.1.0", SubDir),
+    SubInfo1 = rebar_app_info:opts(SubInfo0, SubOpts),
+    SubInfo2 = rebar_app_info:default(SubInfo1, SubDefault),
+    SubInfo3 = rebar_app_info:profiles(SubInfo2, [default]),
+    ?assertEqual(["subapp_native.lfe"],
+                 r3lfe_config:get_first_file_entries(SubInfo3)),
+
+    %% An explicit post-profile setter remains authoritative for the root.
+    SetterOpts = rebar_opts:set(EffectiveOpts, lfe_first_files,
+                                ["direct_override.lfe"]),
+    SetterInfo1 = rebar_app_info:opts(RootInfo0, SetterOpts),
+    SetterInfo2 = rebar_app_info:default(SetterInfo1, EffectiveOpts),
+    SetterInfo3 = rebar_app_info:profiles(
+        SetterInfo2, rebar_state:current_profiles(Profiled)
+    ),
+    ?assertEqual(["direct_override.lfe"],
+                 r3lfe_config:get_first_file_entries(SetterInfo3)),
     ok.
 
 resolve_first_files_orders_original_sources(Config) ->

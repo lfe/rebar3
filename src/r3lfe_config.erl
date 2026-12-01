@@ -8,6 +8,7 @@
     get_out_dir/1,
     get_first_files/1,
     get_first_file_entries/1,
+    capture_root_first_file_base/1,
     source_tags/2,
     resolve_first_files/2,
     is_verbose/1,
@@ -21,6 +22,8 @@
 ]).
 
 -include("r3lfe.hrl").
+
+-define(ROOT_FIRST_FILES_BASE, r3lfe_root_first_files_base).
 
 %%====================================================================
 %% API functions
@@ -89,7 +92,7 @@ get_first_files(AppInfo) ->
 %% AppDir-relative path from a source-root-relative logical filename.
 -spec get_first_file_entries(rebar_app_info:t()) -> [file:filename()].
 get_first_file_entries(AppInfo) ->
-    {Opts, _AppDir, Kind, Default, Profiles} = native_config(AppInfo),
+    {Opts, AppDir, Kind, Default, Profiles} = native_config(AppInfo),
     case Opts of
         undefined -> [];
         _ ->
@@ -103,12 +106,82 @@ get_first_file_entries(AppInfo) ->
                     Shadow = apply_native_profiles(
                         Kind, AppInfo,
                         project_first_file_layers(Opts),
-                        project_first_file_layers(Default),
+                        project_root_first_file_default(
+                            Opts, AppDir, project_first_file_layers(Default)
+                        ),
                         Profiles
                     ),
                     rebar_opts:get(Shadow, erl_first_files, Entries)
             end
     end.
+
+%% @doc Preserve the evaluated root first-file base before rebar discovery
+%% copies profile-applied state options into both root AppInfo dictionaries.
+%% Only this small native value is carried; the state/config is never copied.
+-spec capture_root_first_file_base(rebar_state:t()) -> rebar_state:t().
+capture_root_first_file_base(State) ->
+    Opts = rebar_state:opts(State),
+    Default = rebar_state:default(State),
+    Existing = rebar_opts:get(Opts, ?ROOT_FIRST_FILES_BASE, undefined),
+    case Existing of
+        {_Root, _Entries} -> State;
+        _ ->
+            case root_directory_identity(State) of
+                {ok, RootDir} ->
+                    Entries = rebar_opts:get(Default, lfe_first_files, []),
+                    case is_list(Entries) of
+                        true ->
+                            Snapshot = {RootDir, Entries},
+                            Opts1 = rebar_opts:set(Opts, ?ROOT_FIRST_FILES_BASE,
+                                                   Snapshot),
+                            Default1 = rebar_opts:set(
+                                Default, ?ROOT_FIRST_FILES_BASE, Snapshot
+                            ),
+                            rebar_state:default(
+                                rebar_state:opts(State, Opts1), Default1
+                            );
+                        false ->
+                            State
+                    end;
+                unavailable ->
+                    State
+            end
+    end.
+
+project_root_first_file_default(Opts, AppDir, Default) ->
+    case root_first_file_base(Opts, AppDir) of
+        {ok, Entries} -> rebar_opts:set(Default, erl_first_files, Entries);
+        unavailable -> Default
+    end.
+
+root_first_file_base(Opts, AppDir) ->
+    case rebar_opts:get(Opts, ?ROOT_FIRST_FILES_BASE, undefined) of
+        {RootDir, Entries} when is_list(RootDir), is_list(Entries) ->
+            case directory_identity(AppDir) of
+                {ok, RootDir} -> {ok, Entries};
+                _ -> unavailable
+            end;
+        _ ->
+            unavailable
+    end.
+
+root_directory_identity(State) ->
+    try directory_identity(rebar_dir:root_dir(State)) of
+        {ok, RootDir} -> {ok, RootDir};
+        _ -> unavailable
+    catch
+        _:_ -> unavailable
+    end.
+
+directory_identity(Dir) when is_list(Dir) ->
+    try ec_file:real_dir_path(Dir) of
+        RealDir when is_list(RealDir) -> {ok, RealDir};
+        _ -> unavailable
+    catch
+        _:_ -> unavailable
+    end;
+directory_identity(_) ->
+    unavailable.
 
 %% @doc Resolve configured first-file entries to original source identities.
 %% Each source is paired with the configured source root that discovered it.

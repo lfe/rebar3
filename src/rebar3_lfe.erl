@@ -15,6 +15,10 @@
 init(State) ->
     ?DEBUG("Initializing r3lfe plugin...", []),
 
+    %% Preserve the evaluated root first-file base before native discovery
+    %% copies profile-applied options into the root AppInfo defaults.
+    State0 = r3lfe_config:capture_root_first_file_base(State),
+
     %% When rebar3_lfe is loaded as a checkout dep, rebar3 does not
     %% automatically resolve the plugin's own transitive deps (lfmt).
     %% Probe for lfmt's ebin relative to our compiled beam and add it to
@@ -29,7 +33,7 @@ init(State) ->
 
     %% Register our compiler module with rebar3
     %% This integrates us into rebar3's compilation pipeline
-    State1 = rebar_state:append_compilers(State, [r3lfe_compiler_mod]),
+    State1 = rebar_state:append_compilers(State0, [r3lfe_compiler_mod]),
 
     ?DEBUG("Registered r3lfe_compiler_mod with rebar3", []),
 

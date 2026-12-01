@@ -62,9 +62,13 @@ end_per_testcase(_TestCase, _Config) ->
 plugin_init_succeeds(_Config) ->
     State = rebar_state:new(),
 
-    Result = rebar3_lfe:init(State),
+    {ok, Initialized} = rebar3_lfe:init(State),
 
-    ?assertMatch({ok, _}, Result),
+    Snapshot = rebar_opts:get(rebar_state:opts(Initialized),
+                              r3lfe_root_first_files_base),
+    ?assertMatch({_RootDir, []}, Snapshot),
+    ?assertEqual(Snapshot, rebar_opts:get(rebar_state:default(Initialized),
+                                          r3lfe_root_first_files_base)),
     ok.
 
 plugin_initializes_caches(_Config) ->
