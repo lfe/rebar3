@@ -292,6 +292,18 @@ run_expected_first_worker_reject() {
     [ -z "$beams" ] || fail "$label unexpectedly published a consumer/provider BEAM: $beams"
     echo "EXPECTED-FIRST-WORKER-REJECT $label diagnostic=$diagnostic log=$LOG"
 }
+assert_candidate_checkout_static() {
+    local dir="$1" label="$2" checkout actual_sha status
+    checkout="$(find "$dir/_build" -type d -path '*/plugins/rebar3_lfe' -print -quit 2>/dev/null || true)"
+    [ -n "$checkout" ] || fail "$label did not produce a plugin checkout under its private _build"
+    actual_sha="$(git -C "$checkout" rev-parse --verify HEAD^{commit})" || \
+        fail "$label plugin checkout is not a Git worktree: $checkout"
+    [ "$actual_sha" = "$SOURCE_SHA" ] || \
+        fail "$label plugin checkout pin mismatch expected=$SOURCE_SHA actual=$actual_sha"
+    status="$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)"
+    [ -z "$status" ] || fail "$label plugin checkout is dirty: $checkout"
+    echo "STATIC-PLUGIN-ATTRIBUTION $label checkout=$checkout source_sha=$actual_sha clean=yes"
+}
 capture_snapshot() {
     python3 - "$@" <<'PY'
 import hashlib, json, os, sys
@@ -598,6 +610,7 @@ assert_candidate_runtime "$NO_HOOK_POSITIVE" no-hook-provider-first
 run_expected_first_worker_reject "$NO_HOOK_NEGATIVE" no-hook-consumer-first \
     'illegal guard expression' "$NO_HOOK_NEGATIVE/src/a_consumer.lfe" \
     compile
+assert_candidate_checkout_static "$NO_HOOK_NEGATIVE" no-hook-consumer-first
 
 # One changed listed consumer does not force its unchanged listed provider.
 # When both selected first files change, the configured order still wins.
