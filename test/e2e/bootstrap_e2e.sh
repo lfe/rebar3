@@ -62,13 +62,14 @@ run_escript "$RUN_ROOT" candidate-file-url "$SCRIPT_DIR/template_config.escript"
 PLUGIN_URL="$(grep '^file:' "$LOG" | tail -n 1)"; [ -n "$PLUGIN_URL" ] || fail "candidate URL missing"
 
 write_project() {
-    local dir="$1" app="$2" rel="$3"
+    local dir="$1" app="$2" rel="$3" first_entry
+    case "$rel" in */*) first_entry="src/$rel" ;; *) first_entry="$rel" ;; esac
     mkdir -p "$dir/src" "$dir/include" "$dir/priv" "$(dirname "$dir/src/$rel")"
     cat > "$dir/rebar.config" <<REBAR
 {plugins, [{rebar3_lfe, {git, "$PLUGIN_URL", {ref, "$SOURCE_SHA"}}}]}.
 {deps, [{lfe, "2.2.2"}]}.
 {provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}.
-{lfe_first_files, ["z_provider.lfe", "$rel"]}.
+{lfe_first_files, ["z_provider.lfe", "$first_entry"]}.
 REBAR
     cat > "$dir/src/$app.app.src" <<APPSRC
 {application, $app, [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
