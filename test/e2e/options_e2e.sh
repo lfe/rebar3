@@ -279,8 +279,7 @@ CONFIG
 APP
     cat > "$dir/src/main.lfe" <<'LFE'
 (defmodule main (export (value 0)))
-(include-file "selected.lfe")
-(defun value () (selected-value))
+(defun value () 42)
 LFE
 }
 compile_info_has() {
@@ -307,6 +306,11 @@ write_option_app "$NO_HOOK" '[]' no
 mkdir -p "$NO_HOOK/z" "$NO_HOOK/a"
 printf '%s\n' "(defmacro selected-value () 901)" > "$NO_HOOK/z/selected.lfe"
 printf '%s\n' "(defmacro selected-value () 102)" > "$NO_HOOK/a/selected.lfe"
+cat > "$NO_HOOK/src/main.lfe" <<'LFE'
+(defmodule main (export (value 0)))
+(include-file "selected.lfe")
+(defun value () (selected-value))
+LFE
 python3 - "$NO_HOOK/rebar.config" "$NO_HOOK/z" "$NO_HOOK/a" <<'PY'
 from pathlib import Path
 import sys
