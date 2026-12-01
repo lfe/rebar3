@@ -731,6 +731,7 @@ selected_cache_root_survives_registry_change(Config) ->
     OtherCacheRoot = rebar_app_info:out_dir(AppB),
     OutA = rebar_app_info:ebin_dir(AppA),
     OutB = rebar_app_info:ebin_dir(AppB),
+    ok = filelib:ensure_dir(filename:join(OutA, "placeholder")),
     DagLabel = "selected-cache-root",
     G = rebar_compiler_dag:init(SelectedCacheRoot, r3lfe_compiler_mod, DagLabel, []),
     try
