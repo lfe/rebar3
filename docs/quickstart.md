@@ -235,8 +235,12 @@ The listed files compile in this order before the remaining changed sources.
 Entries may name a source by its exact path relative to the application
 directory or by its dotted logical filename relative to a configured source
 directory (for example, `macro.priority.lfe` for `src/macro/priority.lfe`).
-Missing entries and logical names that identify more than one source are
-reported before any LFE source worker runs.
+Entries are validated against the original sources in the application's main
+and native extra source directories. This lets a native extra-source compile
+recognize a configured file from another source root without adding that file
+to the current compile batch or output directory. Missing entries and logical
+names that identify more than one source are reported before any LFE source
+worker runs.
 
 ### Source Directories
 

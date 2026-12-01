@@ -127,9 +127,11 @@ needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
     %% Resolve configured first-file entries against the complete set of
     %% discovered originals before incremental freshness filters it.
     SourceTags = r3lfe_config:source_tags(AppInfo, FoundFiles),
-    FirstFiles = case r3lfe_config:resolve_first_files(AppInfo, SourceTags) of
+    FirstFiles = case r3lfe_config:resolve_first_files_in_app(
+        AppInfo, SourceTags
+    ) of
         {ok, Resolved} -> Resolved;
-        {error, Reason} -> erlang:error({first_file_resolution, Reason})
+        {error, Reason} -> throw(?PRV_ERROR({first_file_resolution, Reason}))
     end,
 
     CacheRoot = rebar_app_info:out_dir(AppInfo),
@@ -392,7 +394,11 @@ clean(Files, AppInfo) ->
 %% @doc Add format_error/1 callback for provider-level errors
 -spec format_error(term()) -> [byte() | [term()]].
 format_error(Reason) ->
-    r3lfe_compile_worker:format_error(Reason).
+    case Reason of
+        {first_file_resolution, FirstFileReason} ->
+            r3lfe_prv_compile:format_error({first_file_error, FirstFileReason});
+        _ -> r3lfe_compile_worker:format_error(Reason)
+    end.
 
 %%====================================================================
 %% Internal functions

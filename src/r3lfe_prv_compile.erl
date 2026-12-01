@@ -86,7 +86,7 @@ format_error({compilation_error, Reason}) ->
 format_error({package_error, Reason}) ->
     lists:flatten(io_lib:format("Package preparation failed: ~p", [Reason]));
 format_error({first_file_error, Reason}) ->
-    lists:flatten(io_lib:format("Invalid lfe_first_files configuration: ~p", [Reason]));
+    lists:flatten(io_lib:format("Invalid lfe_first_files configuration: ~tp", [Reason]));
 format_error(Reason) ->
     lists:flatten(io_lib:format("~p", [Reason])).
 
@@ -129,7 +129,7 @@ compile_app(AppInfo, State) ->
 
     %% Resolve first files against the complete discovered source set before
     %% package identity validation or any compile worker can run.
-    ResolvedFirstFiles = case r3lfe_config:resolve_first_files(
+    ResolvedFirstFiles = case r3lfe_config:resolve_first_files_in_app(
         AppInfo, AllFilesWithSrcDirs
     ) of
         {ok, FirstFiles} -> FirstFiles;

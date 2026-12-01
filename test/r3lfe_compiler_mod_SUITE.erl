@@ -31,6 +31,8 @@
     compile_returns_warnings/1,
     compile_returns_errors/1,
     needed_files_with_first_files/1,
+    needed_files_validates_first_files_across_native_scopes/1,
+    native_scope_first_file_discovery_uses_native_eligibility/1,
     needed_files_parallel_compilation/1,
     check_dependencies_newer_dependency_missing/1,
     check_dependencies_newer_dependency_modified/1,
@@ -65,6 +67,8 @@ all() ->
         compile_returns_warnings,
         compile_returns_errors,
         needed_files_with_first_files,
+        needed_files_validates_first_files_across_native_scopes,
+        native_scope_first_file_discovery_uses_native_eligibility,
         needed_files_parallel_compilation,
         check_dependencies_newer_dependency_missing,
         check_dependencies_newer_dependency_modified,
@@ -339,6 +343,11 @@ format_error_returns_string(_Config) ->
     Result = r3lfe_compiler_mod:format_error(some_error),
 
     ?assert(is_list(Result) orelse is_binary(Result)),
+    FirstFileError = r3lfe_compiler_mod:format_error(
+        {first_file_resolution, {first_file_not_found, "src-extra/missing.lfe"}}
+    ),
+    ?assert(is_list(FirstFileError) orelse is_binary(FirstFileError)),
+    ?assert(string:str(lists:flatten(FirstFileError), "src-extra/missing.lfe") > 0),
     ok.
 
 dependencies_with_include_dirs(Config) ->
@@ -469,6 +478,125 @@ needed_files_with_first_files(Config) ->
     ?assertEqual([File2, File1], FirstNeeded),
 
     digraph:delete(G),
+    ok.
+
+needed_files_validates_first_files_across_native_scopes(Config) ->
+    TestDir = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(TestDir),
+    AppDir = maps:get(dir, AppData),
+    SrcDir = maps:get(src_dir, AppData),
+    ExtraDir = filename:join(AppDir, "src-extra"),
+    SupportDir = filename:join(AppDir, "test-support"),
+    ok = filelib:ensure_dir(filename:join(ExtraDir, "placeholder")),
+    ok = filelib:ensure_dir(filename:join(SupportDir, "placeholder")),
+    Provider = filename:join(SrcDir, "z_provider.lfe"),
+    ForeignFirst = filename:join(ExtraDir, "a_consumer.lfe"),
+    Support = filename:join(SupportDir, "extra_support.lfe"),
+    test_utils:write_file(Provider,
+        "(defmodule z_provider (export-macro literal))\n(defmacro literal () 901)\n"),
+    test_utils:write_file(ForeignFirst,
+        "(defmodule a_consumer (export (value 0)))\n(defun value () (z_provider:literal))\n"),
+    test_utils:write_file(Support,
+        "(defmodule extra_support (export (value 0)))\n(defun value () 77)\n"),
+
+    {ok, AppInfo0} = rebar_app_info:new(test_app, "0.1.0", AppDir),
+    Opts0 = rebar_app_info:opts(AppInfo0),
+    Opts1 = rebar_opts:set(Opts0, src_dirs, ["src", "src-extra"]),
+    Opts2 = rebar_opts:set(Opts1, extra_src_dirs, ["test-support"]),
+    Opts3 = rebar_opts:set(Opts2, lfe_first_files,
+        ["src-extra/a_consumer.lfe"]),
+    AppInfo = rebar_app_info:opts(AppInfo0, Opts3),
+    G = rebar_compiler_dag:init(
+        rebar_app_info:out_dir(AppInfo), r3lfe_compiler_mod, undefined, []
+    ),
+
+    %% Obtain the native extra AppInfo instead of recreating its ebin/default
+    %% ownership by hand. analyze_all_extras performs SDK analysis only.
+    {_Contexts, [ExtraAppInfo]} = rebar_compiler:analyze_all_extras(
+        {r3lfe_compiler_mod, G}, [AppInfo]
+    ),
+    ExtraContext = r3lfe_compiler_mod:context(ExtraAppInfo),
+    OutMappings = maps:get(out_mappings, ExtraContext),
+    digraph:add_vertex(G, Provider),
+    digraph:add_vertex(G, Support),
+
+    %% This is the native EXTRA callback shape: its current batch contains a
+    %% main-root provider and a current extra-root file. The configured first
+    %% in src-extra validates, but never becomes selected work or a snapshot.
+    {{[], SnapshotOpts}, {{[], [Provider, Support]}, SameSnapshotOpts}} =
+        r3lfe_compiler_mod:needed_files(
+            G, [Provider, Support], OutMappings, ExtraAppInfo
+        ),
+    ?assertEqual(SnapshotOpts, SameSnapshotOpts),
+    ?assertEqual(2, length(SnapshotOpts)),
+    [Snapshot | _] = SnapshotOpts,
+    ?assertEqual(9, tuple_size(Snapshot)),
+    ?assertEqual(r3lfe_snapshot, element(1, Snapshot)),
+    ?assertEqual(Provider, element(2, Snapshot)),
+    ?assert(is_map(element(3, Snapshot))),
+    ?assert(is_list(element(5, Snapshot))),
+    ?assert(is_list(element(6, Snapshot))),
+    ?assert(is_map(element(7, Snapshot))),
+    ?assert(is_binary(element(8, Snapshot))),
+    ?assertEqual(rebar_app_info:out_dir(ExtraAppInfo), element(9, Snapshot)),
+    Context = element(7, Snapshot),
+    ?assertEqual(rebar_app_info:name(ExtraAppInfo), maps:get(app, Context)),
+    ?assertEqual(rebar_app_info:dir(ExtraAppInfo), maps:get(app_dir, Context)),
+    ?assertEqual(rebar_app_info:ebin_dir(ExtraAppInfo),
+        maps:get(output_dir, Context)),
+    ?assertEqual(r3lfe_config:get_src_dirs(ExtraAppInfo),
+        maps:get(source_roots, Context)),
+    ?assertEqual(rebar_app_info:ebin_dir(ExtraAppInfo),
+        proplists:get_value(".beam", OutMappings)),
+
+    %% Adding a current provider to the ordered list changes selection/order
+    %% but preserves every field of the native source snapshots.
+    OrderedOpts = rebar_opts:set(rebar_app_info:opts(ExtraAppInfo),
+        lfe_first_files, ["src/z_provider.lfe", "src-extra/a_consumer.lfe"]),
+    OrderedAppInfo = rebar_app_info:opts(ExtraAppInfo, OrderedOpts),
+    {{[Provider], OrderedSnapshotOpts}, {{[], [Support]}, OrderedAgain}} =
+        r3lfe_compiler_mod:needed_files(
+            G, [Provider, Support], OutMappings, OrderedAppInfo
+        ),
+    ?assertEqual(OrderedSnapshotOpts, OrderedAgain),
+    ?assertEqual(SnapshotOpts, OrderedSnapshotOpts),
+    ?assertNot(lists:member(ForeignFirst,
+        [element(2, Item) || Item <- SnapshotOpts])),
+    ?assertEqual([Provider, Support], [element(2, Item) || Item <- SnapshotOpts]),
+
+    digraph:delete(G),
+    ok.
+
+native_scope_first_file_discovery_uses_native_eligibility(Config) ->
+    TestDir = ?config(test_dir, Config),
+    AppData = test_utils:create_test_app(TestDir),
+    AppDir = maps:get(dir, AppData),
+    NestedDir = filename:join([AppDir, "src-extra", "nested"]),
+    ok = filelib:ensure_dir(filename:join(NestedDir, "placeholder")),
+    NestedSource = filename:join(NestedDir, "not-recursive.lfe"),
+    test_utils:write_file(NestedSource, "(defmodule not_recursive)\n"),
+    AppleDoubleSource = filename:join([AppDir, "src-extra", "._hidden.lfe"]),
+    test_utils:write_file(AppleDoubleSource, "not a native source\n"),
+    {ok, AppInfo0} = rebar_app_info:new(test_app, "0.1.0", AppDir),
+    Opts0 = rebar_app_info:opts(AppInfo0),
+    Opts1 = rebar_opts:set(Opts0, src_dirs, ["src-extra"]),
+    Opts2 = rebar_opts:set(Opts1, extra_src_dirs, ["src"]),
+    Opts3 = rebar_opts:set(Opts2, erlc_compiler, [{recursive, false}]),
+    Opts4 = rebar_opts:set(Opts3, lfe_first_files,
+        ["src-extra/nested/not-recursive.lfe"]),
+    AppInfo = rebar_app_info:opts(AppInfo0, Opts4),
+    ?assertEqual(
+        {error, {first_file_not_found, "src-extra/nested/not-recursive.lfe"}},
+        r3lfe_config:resolve_first_files_in_app(AppInfo, [])
+    ),
+    AppleDoubleOpts = rebar_opts:set(Opts4, lfe_first_files,
+        ["src-extra/._hidden.lfe"]),
+    ?assertEqual(
+        {error, {first_file_not_found, "src-extra/._hidden.lfe"}},
+        r3lfe_config:resolve_first_files_in_app(
+            rebar_app_info:opts(AppInfo0, AppleDoubleOpts), []
+        )
+    ),
     ok.
 
 needed_files_parallel_compilation(Config) ->

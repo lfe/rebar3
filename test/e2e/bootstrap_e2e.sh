@@ -116,6 +116,19 @@ main([Ebin]) ->
     io:format("module=a_consumer value=901 proof=902~n").
 ESCRIPT
 }
+write_extra_scope_reader() {
+    cat > "$RUN_ROOT/read_extra_scope.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([MainEbin, ExtraEbin]) ->
+    true = code:add_patha(ExtraEbin),
+    true = code:add_patha(MainEbin),
+    {module, a_consumer} = code:load_file(a_consumer),
+    {module, extra_support} = code:load_file(extra_support),
+    901 = a_consumer:value(),
+    77 = extra_support:value(),
+    io:format("main_consumer=901 extra_support=77~n").
+ESCRIPT
+}
 write_debug_reader() {
     cat > "$RUN_ROOT/check_debug_info.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
@@ -215,7 +228,7 @@ within(Path, Parent) ->
     AbsParent = filename:absname(Parent),
     lists:prefix(AbsParent ++ "/", AbsPath).
 ESCRIPT
-worker_lines() { grep -E 'Compiling (src/|src-extra/).*\.lfe' "$1" || true; }
+worker_lines() { grep -E 'Compiling (src/|src-extra/|test-support/).*\.lfe' "$1" || true; }
 worker_count() { worker_lines "$1" | wc -l | tr -d ' '; }
 assert_candidate_runtime() {
     local dir="$1" label="$2" proof="$1/$2-runtime-proof.term" checkout module
@@ -363,6 +376,102 @@ run_case() {
         assert_candidate_runtime "$dir" "$label"
     fi
 }
+
+# A native extra-source consumer must validate first identities across the
+# complete app source universe without adding foreign files to its output.
+EXTRA_SCOPE="$RUN_ROOT/extra-source-scope"
+mkdir -p "$EXTRA_SCOPE/src" "$EXTRA_SCOPE/src-extra" "$EXTRA_SCOPE/test-support"
+cat > "$EXTRA_SCOPE/src/z_provider.lfe" <<'EXTRA_PROVIDER'
+(defmodule z_provider (export-macro literal))
+(defmacro literal () 901)
+EXTRA_PROVIDER
+cat > "$EXTRA_SCOPE/src-extra/a_consumer.lfe" <<'EXTRA_CONSUMER'
+(defmodule a_consumer (export (value 0)))
+(defun value () (z_provider:literal))
+EXTRA_CONSUMER
+cat > "$EXTRA_SCOPE/test-support/extra_support.lfe" <<'EXTRA_SUPPORT'
+(defmodule extra_support (export (value 0)))
+(defun value () 77)
+EXTRA_SUPPORT
+cat > "$EXTRA_SCOPE/src-extra/bootstrap_extra_scope_e2e.app.src" <<'EXTRA_APP'
+{application, bootstrap_extra_scope_e2e,
+ [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
+EXTRA_APP
+write_config "$EXTRA_SCOPE" "" \
+    '{src_dirs, ["src", "src-extra"]}. {extra_src_dirs, ["test-support"]}.' \
+    "" '{lfe_first_files, ["src/z_provider.lfe", "src-extra/a_consumer.lfe"]}.' ""
+capture_snapshot "$RUN_ROOT/logs/extra-scope-sources.json" \
+    "$EXTRA_SCOPE/src/z_provider.lfe" "$EXTRA_SCOPE/src-extra/a_consumer.lfe" \
+    "$EXTRA_SCOPE/test-support/extra_support.lfe"
+run_rebar "$EXTRA_SCOPE" extra-scope-no-hook-cold compile
+EXTRA_SCOPE_LOG="$LOG"
+assert_order "$EXTRA_SCOPE_LOG" z_provider.lfe src-extra/a_consumer.lfe
+assert_population "$EXTRA_SCOPE_LOG" src/z_provider.lfe \
+    src-extra/a_consumer.lfe test-support/extra_support.lfe
+MAIN_EBIN="$EXTRA_SCOPE/_build/default/lib/bootstrap_extra_scope_e2e/ebin"
+SUPPORT_EBIN="$EXTRA_SCOPE/_build/default/lib/bootstrap_extra_scope_e2e/test-support"
+[ -f "$MAIN_EBIN/a_consumer.beam" ] || fail "main-scope consumer BEAM missing"
+[ -f "$SUPPORT_EBIN/extra_support.beam" ] || fail "extra-scope support BEAM missing"
+[ ! -e "$SUPPORT_EBIN/a_consumer.beam" ] || \
+    fail "main-scope first consumer leaked into extra output"
+write_extra_scope_reader
+run_escript "$EXTRA_SCOPE" extra-scope-no-hook-products \
+    "$RUN_ROOT/read_extra_scope.escript" "$MAIN_EBIN" "$SUPPORT_EBIN"
+grep -Fq 'main_consumer=901 extra_support=77' "$LOG" || \
+    fail "extra-source products were missing or compiled into the wrong output"
+assert_snapshot "$RUN_ROOT/logs/extra-scope-sources.json"
+assert_candidate_runtime "$EXTRA_SCOPE" extra-scope-no-hook-cold
+assert_snapshot "$RUN_ROOT/logs/extra-scope-sources.json"
+
+# Native no-hook validation must reject missing and cross-scope ambiguous
+# identities before any compiler worker, including after outputs are warm.
+NATIVE_MISSING_COLD="$RUN_ROOT/native-missing-first-cold"
+write_project "$NATIVE_MISSING_COLD" bootstrap_native_missing_cold_e2e a_consumer.lfe
+write_config "$NATIVE_MISSING_COLD" "" "" "" \
+    '{lfe_first_files, ["src-extra/not-present.lfe"]}.' ""
+run_reject "$NATIVE_MISSING_COLD" native-missing-first-cold \
+    'first_file_not_found' compile
+grep -Fq 'src-extra/not-present.lfe' "$LOG" || \
+    fail "native missing-first diagnostic omitted the configured entry"
+
+NATIVE_MISSING_WARM="$RUN_ROOT/native-missing-first-warm"
+write_project "$NATIVE_MISSING_WARM" bootstrap_native_missing_warm_e2e a_consumer.lfe
+write_config "$NATIVE_MISSING_WARM" "" "" "" \
+    '{lfe_first_files, ["z_provider.lfe", "a_consumer.lfe"]}.' ""
+run_rebar "$NATIVE_MISSING_WARM" native-missing-first-warm-valid compile
+run_value "$NATIVE_MISSING_WARM" bootstrap_native_missing_warm_e2e \
+    native-missing-first-warm-valid 901
+write_config "$NATIVE_MISSING_WARM" "" "" "" \
+    '{lfe_first_files, ["src-extra/not-present.lfe"]}.' ""
+run_reject "$NATIVE_MISSING_WARM" native-missing-first-warm-invalid \
+    'first_file_not_found' compile
+grep -Fq 'src-extra/not-present.lfe' "$LOG" || \
+    fail "warm native missing-first diagnostic omitted the configured entry"
+
+NATIVE_AMBIGUOUS="$RUN_ROOT/native-ambiguous-main-extra"
+mkdir -p "$NATIVE_AMBIGUOUS/src" "$NATIVE_AMBIGUOUS/src-extra"
+cat > "$NATIVE_AMBIGUOUS/src/bootstrap_native_ambiguous_e2e.app.src" <<'NATIVE_AMBIG_APP'
+{application, bootstrap_native_ambiguous_e2e,
+ [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
+NATIVE_AMBIG_APP
+cat > "$NATIVE_AMBIGUOUS/src/shared.lfe" <<'NATIVE_AMBIG_MAIN'
+(defmodule shared (export (value 0)))
+(defun value () 11)
+NATIVE_AMBIG_MAIN
+cat > "$NATIVE_AMBIGUOUS/src-extra/shared.lfe" <<'NATIVE_AMBIG_EXTRA'
+(defmodule shared (export (value 0)))
+(defun value () 22)
+NATIVE_AMBIG_EXTRA
+write_config "$NATIVE_AMBIGUOUS" "" \
+    '{src_dirs, ["src"]}. {extra_src_dirs, ["src-extra"]}.' "" \
+    '{lfe_first_files, ["shared.lfe"]}.' ""
+run_reject "$NATIVE_AMBIGUOUS" native-ambiguous-main-extra \
+    'ambiguous_first_file' compile
+grep -Fq "$NATIVE_AMBIGUOUS/src/shared.lfe" "$LOG" || \
+    fail "native cross-scope ambiguity omitted the main candidate"
+grep -Fq "$NATIVE_AMBIGUOUS/src-extra/shared.lfe" "$LOG" || \
+    fail "native cross-scope ambiguity omitted the extra candidate"
+
 for mode in flat mixed; do
     dir="$RUN_ROOT/$mode"
     if [ "$mode" = flat ]; then app=bootstrap_flat_e2e; rel=a_consumer.lfe;

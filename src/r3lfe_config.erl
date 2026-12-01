@@ -11,6 +11,7 @@
     capture_root_first_file_base/1,
     source_tags/2,
     resolve_first_files/2,
+    resolve_first_files_in_app/2,
     is_verbose/1,
     merge_opts/2
 ]).
@@ -183,8 +184,28 @@ directory_identity(Dir) when is_list(Dir) ->
 directory_identity(_) ->
     unavailable.
 
-%% @doc Resolve configured first-file entries to original source identities.
-%% Each source is paired with the configured source root that discovered it.
+%% Resolve first-file identities against every native source root, while
+%% keeping the caller's current discovery tags separate from native extra
+%% roots. Extra-root sources are validation evidence only: they must not be
+%% added to the selected compiler batch or its snapshots.
+-spec resolve_first_files_in_app(
+    rebar_app_info:t(), [{file:filename(), file:filename()}]
+) -> {ok, [file:filename()]} | {error, term()}.
+resolve_first_files_in_app(AppInfo, SourceTags) ->
+    Entries = get_first_file_entries(AppInfo),
+    case is_list(Entries) of
+        false -> {error, {invalid_first_files, Entries}};
+        true when Entries =:= [] -> {ok, []};
+        true ->
+            ValidationTags = SourceTags ++ additional_native_source_tags(
+                AppInfo, SourceTags
+            ),
+            resolve_first_entries(Entries, AppInfo, ValidationTags, [])
+    end.
+
+%% @doc Resolve configured first-file entries using only supplied tags.
+%% Production callers that need native extra-root validation use
+%% resolve_first_files_in_app/2 instead.
 -spec resolve_first_files(rebar_app_info:t(), [{file:filename(), file:filename()}]) ->
     {ok, [file:filename()]} | {error, term()}.
 resolve_first_files(AppInfo, SourceTags) ->
@@ -207,6 +228,32 @@ source_tags(AppInfo, Sources) ->
             relative -> filename:absname(filename:join(AppDir, Source))
         end],
         Root <- Roots, source_alias(SourcePath, Root) =/= undefined].
+
+additional_native_source_tags(AppInfo, CurrentSourceTags) ->
+    AppDir = rebar_app_info:dir(AppInfo),
+    Opts = rebar_app_info:opts(AppInfo),
+    CurrentRoots = lists:usort(
+        [Root || {_Source, Root} <- CurrentSourceTags]
+    ),
+    NativeRoots = normalize_src_dirs(
+        AppDir,
+        [?DEFAULT_SRC_DIR | rebar_dir:all_src_dirs(Opts, [], [])]
+    ),
+    AdditionalRoots = [
+        Root || Root <- NativeRoots,
+                not lists:member(Root, CurrentRoots)
+    ],
+    lists:flatmap(
+        fun(AbsoluteRoot) ->
+            Recursive = rebar_dir:recursive(Opts, AbsoluteRoot),
+            SourceExtRe = "^(?!\\._).*\\.lfe$",
+            Sources = rebar_utils:find_files_in_dirs(
+                [AbsoluteRoot], SourceExtRe, Recursive
+            ),
+            [{filename:absname(Source), AbsoluteRoot} || Source <- Sources]
+        end,
+        AdditionalRoots
+    ).
 
 resolve_first_entries([], _AppInfo, _SourceTags, Resolved) ->
     {ok, Resolved};
