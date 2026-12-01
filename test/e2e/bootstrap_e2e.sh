@@ -105,18 +105,15 @@ main([Ebin]) ->
               [a_consumer:value(), apply(Left, value, []), apply(Right, value, [])]).
 ESCRIPT
 }
-write_bad_order_reader() {
-    cat > "$RUN_ROOT/read_bad_order.escript" <<'ESCRIPT'
+write_guard_macro_reader() {
+    cat > "$RUN_ROOT/read_guard_macro.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
 main([Ebin]) ->
     true = code:add_patha(Ebin),
     {module, a_consumer} = code:load_file(a_consumer),
-    try a_consumer:value() of
-        Value -> io:format("unexpected_value=~p~n", [Value]), halt(3)
-    catch
-        error:undef -> io:format("expected=undef~n");
-        exit:{undef, _} -> io:format("expected=undef~n")
-    end.
+    901 = a_consumer:value(),
+    902 = a_consumer:proof(),
+    io:format("module=a_consumer value=901 proof=902~n").
 ESCRIPT
 }
 write_debug_reader() {
@@ -272,6 +269,28 @@ run_reject() {
     grep -Fq "$diagnostic" "$LOG" || fail "$label diagnostic missing: $diagnostic"
     [ "$(worker_count "$LOG")" -eq 0 ] || fail "$label started an LFE worker before rejection"
     echo "EXPECTED-REJECT $label diagnostic=$diagnostic log=$LOG"
+}
+run_expected_first_worker_reject() {
+    local dir="$1" label="$2" diagnostic="$3" consumer_path="$4" status=0 first_worker beams
+    shift 4
+    new_log "$label"
+    /bin/bash "$LAUNCHER" "$RUN_ROOT" "$OWNER" "$SOURCE_DIR" "$SOURCE_BRANCH" \
+        "$SOURCE_SHA" "$MANIFEST" "$dir" "$label" -- "$REAL_REBAR3" "$@" > "$LOG" 2>&1 || status=$?
+    echo "exit=$status" >> "$LOG"
+    [ "$status" -ne 0 ] || fail "$label unexpectedly succeeded"
+    grep -Fq "$diagnostic" "$LOG" || fail "$label diagnostic missing: $diagnostic"
+    grep -Fq "$consumer_path" "$LOG" || fail "$label diagnostic omitted consumer path: $consumer_path"
+    first_worker="$(worker_lines "$LOG" | head -n 1)"
+    case "$first_worker" in
+        *"Compiling src/a_consumer.lfe"*) ;;
+        *) fail "$label first worker was not the consumer: $first_worker" ;;
+    esac
+    if grep -Fq 'Compiling src/z_provider.lfe' "$LOG"; then
+        fail "$label compiled provider after its expected first-worker failure"
+    fi
+    beams="$(find "$dir/_build" -type f \( -name a_consumer.beam -o -name z_provider.beam \) -print -quit 2>/dev/null || true)"
+    [ -z "$beams" ] || fail "$label unexpectedly published a consumer/provider BEAM: $beams"
+    echo "EXPECTED-FIRST-WORKER-REJECT $label diagnostic=$diagnostic log=$LOG"
 }
 capture_snapshot() {
     python3 - "$@" <<'PY'
@@ -526,21 +545,59 @@ CONSUMER_EVENTS="$(grep -F 'Compiling src/nested/a_consumer.lfe' "$OVERLAP_LOG" 
 run_value "$OVERLAPPING" bootstrap_overlap_e2e overlap-cold 901
 assert_candidate_runtime "$OVERLAPPING" overlap-cold
 
-# The no-hook single explicit compile phase is a real negative control: with
-# configured consumer-before-provider order its just-produced BEAM calls an
-# unavailable runtime function, so value observation must be undef.
-NO_HOOK="$RUN_ROOT/no-hook-wrong-order"
-write_project "$NO_HOOK" bootstrap_no_hook_e2e a_consumer.lfe
-write_config "$NO_HOOK" "" "" "" \
+# Matched no-hook controls distinguish a genuinely available compile-time
+# literal macro from a consumer-first compile, where the same macro call is
+# illegal inside a guard before the provider can be compiled.
+NO_HOOK_POSITIVE="$RUN_ROOT/no-hook-provider-first"
+write_project "$NO_HOOK_POSITIVE" bootstrap_no_hook_positive_e2e a_consumer.lfe
+cat > "$NO_HOOK_POSITIVE/src/a_consumer.lfe" <<'GUARD_CONSUMER'
+(defmodule a_consumer (export (value 0) (proof 0)))
+(defun value () (z_provider:literal))
+(defun proof
+  (() (when (=:= (z_provider:literal) 901)) 902))
+GUARD_CONSUMER
+write_config "$NO_HOOK_POSITIVE" "" "" "" \
+    '{lfe_first_files, ["z_provider.lfe", "a_consumer.lfe"]}.' ""
+NO_HOOK_NEGATIVE="$RUN_ROOT/no-hook-consumer-first"
+write_project "$NO_HOOK_NEGATIVE" bootstrap_no_hook_negative_e2e a_consumer.lfe
+cat > "$NO_HOOK_NEGATIVE/src/a_consumer.lfe" <<'GUARD_CONSUMER'
+(defmodule a_consumer (export (value 0) (proof 0)))
+(defun value () (z_provider:literal))
+(defun proof
+  (() (when (=:= (z_provider:literal) 901)) 902))
+GUARD_CONSUMER
+if ! cmp -s "$NO_HOOK_POSITIVE/src/a_consumer.lfe" "$NO_HOOK_NEGATIVE/src/a_consumer.lfe"; then
+    fail "matched no-hook consumers differ in source bytes"
+fi
+write_config "$NO_HOOK_NEGATIVE" "" "" "" \
     '{lfe_first_files, ["a_consumer.lfe", "z_provider.lfe"]}.' ""
-run_rebar "$NO_HOOK" no-hook-wrong-order compile
-NO_HOOK_LOG="$LOG"
-assert_order "$NO_HOOK_LOG" a_consumer.lfe z_provider.lfe
-write_bad_order_reader
-NO_HOOK_EBIN="$(find_app_ebin "$NO_HOOK" bootstrap_no_hook_e2e)"
-run_escript "$NO_HOOK" no-hook-wrong-order-product "$RUN_ROOT/read_bad_order.escript" "$NO_HOOK_EBIN"
-grep -Fq 'expected=undef' "$LOG" || fail "wrong-order no-hook consumer did not fail with undef"
-assert_candidate_runtime "$NO_HOOK" no-hook-wrong-order
+
+run_rebar "$NO_HOOK_POSITIVE" no-hook-provider-first-cold compile
+NO_HOOK_POSITIVE_LOG="$LOG"
+assert_order "$NO_HOOK_POSITIVE_LOG" z_provider.lfe a_consumer.lfe
+NO_HOOK_POSITIVE_EBIN="$(find_app_ebin "$NO_HOOK_POSITIVE" bootstrap_no_hook_positive_e2e)"
+write_guard_macro_reader
+run_escript "$NO_HOOK_POSITIVE" no-hook-provider-first-product \
+    "$RUN_ROOT/read_guard_macro.escript" "$NO_HOOK_POSITIVE_EBIN"
+grep -Fq 'module=a_consumer value=901 proof=902' "$LOG" || \
+    fail "provider-first guarded macro products were incorrect"
+capture_snapshot "$RUN_ROOT/logs/no-hook-provider-first-products.json" \
+    "$NO_HOOK_POSITIVE/src/a_consumer.lfe" "$NO_HOOK_POSITIVE/src/z_provider.lfe" \
+    "$NO_HOOK_POSITIVE_EBIN/a_consumer.beam" "$NO_HOOK_POSITIVE_EBIN/z_provider.beam"
+run_rebar "$NO_HOOK_POSITIVE" no-hook-provider-first-noop compile
+NO_HOOK_POSITIVE_NOOP_LOG="$LOG"
+[ "$(worker_count "$NO_HOOK_POSITIVE_NOOP_LOG")" -eq 0 ] || \
+    fail "provider-first guarded macro repeat compile was not a no-op"
+assert_snapshot "$RUN_ROOT/logs/no-hook-provider-first-products.json"
+run_escript "$NO_HOOK_POSITIVE" no-hook-provider-first-noop-product \
+    "$RUN_ROOT/read_guard_macro.escript" "$NO_HOOK_POSITIVE_EBIN"
+grep -Fq 'module=a_consumer value=901 proof=902' "$LOG" || \
+    fail "provider-first guarded macro products changed after no-op"
+assert_candidate_runtime "$NO_HOOK_POSITIVE" no-hook-provider-first
+
+run_expected_first_worker_reject "$NO_HOOK_NEGATIVE" no-hook-consumer-first \
+    'illegal guard expression' "$NO_HOOK_NEGATIVE/src/a_consumer.lfe" \
+    compile
 
 # One changed listed consumer does not force its unchanged listed provider.
 # When both selected first files change, the configured order still wins.
