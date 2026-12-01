@@ -646,13 +646,19 @@ resolve_first_files_orders_original_sources(Config) ->
     Z = filename:join(Src, "z.lfe"),
     SharedLeft = filename:join(Left, "shared.lfe"),
     SharedRight = filename:join(Right, "shared.lfe"),
+    Nested = filename:join(Src, "nested/child.lfe"),
     Opts0 = rebar_app_info:opts(AppInfo),
     Opts = rebar_opts:set(Opts0, lfe_first_files,
-        ["z.lfe", SharedRight, "left/shared.lfe", "src/z.lfe"]),
+        ["z.lfe", SharedRight, "left/shared.lfe", "src/z.lfe",
+         "nested.child.lfe"]),
     AppInfo1 = rebar_app_info:opts(AppInfo, Opts),
-    Tags = [{Z, Src}, {SharedLeft, Left}, {SharedRight, Right}],
-    ?assertEqual({ok, [Z, SharedRight, SharedLeft]},
+    Tags = [{Z, Src}, {SharedLeft, Left}, {SharedRight, Right}, {Nested, Src}],
+    ?assertEqual({ok, [Z, SharedRight, SharedLeft, Nested]},
         r3lfe_config:resolve_first_files(AppInfo1, Tags)),
+    Arbitrary = rebar_app_info:opts(AppInfo,
+        rebar_opts:set(Opts0, lfe_first_files, ["child.lfe"])),
+    ?assertEqual({error, {first_file_not_found, "child.lfe"}},
+        r3lfe_config:resolve_first_files(Arbitrary, [{Nested, Src}])),
     ok.
 
 resolve_first_files_rejects_ambiguous_and_missing(Config) ->

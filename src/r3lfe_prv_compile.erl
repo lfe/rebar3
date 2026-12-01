@@ -206,8 +206,15 @@ compile_files(AllFilesWithSrcDirs, FirstFiles, AppInfo, State) ->
     FilesToCompile = AllFilesWithSrcDirs,
 
     %% Keep selected originals in the user's configured sequence.
-    First = [Pair || File <- FirstFiles, Pair <- FilesToCompile,
-                     element(1, Pair) =:= File],
+    First = lists:flatmap(
+        fun(File) ->
+            case lists:keyfind(File, 1, FilesToCompile) of
+                false -> [];
+                FirstTag -> [FirstTag]
+            end
+        end,
+        FirstFiles
+    ),
     Rest = [Pair || Pair = {File, _} <- FilesToCompile,
                     not lists:member(File, FirstFiles)],
 

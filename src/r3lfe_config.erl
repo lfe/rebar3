@@ -176,7 +176,8 @@ source_alias(Source, Root) ->
     SourceParts = filename:split(filename:absname(Source)),
     RootParts = filename:split(filename:absname(Root)),
     case relative_parts(RootParts, SourceParts) of
-        {ok, Parts} -> normalize_relative(filename:join(Parts));
+        {ok, _Parts} ->
+            r3lfe_package:calculate_module_name(Source, Root) ++ ?LFE_SRC_EXTENSION;
         error -> undefined
     end.
 

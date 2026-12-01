@@ -13,7 +13,7 @@ resolve_executable() {
     [ -x "$path" ] || { echo "executable missing: $path" >&2; return 1; }
     printf '%s/%s\n' "$(cd "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
 }
-REAL_REBAR3="$(resolve_executable "${REBAR3:-/opt/homebrew/bin/rebar3}")"
+REAL_REBAR3="$(resolve_executable "${CI_PIN_REAL_REBAR3:-/opt/homebrew/bin/rebar3}")"
 REAL_ESCRIPT="$(resolve_executable "${CI_PIN_REAL_ESCRIPT:-/opt/homebrew/bin/escript}")"
 REAL_ERL="$(resolve_executable "${CI_PIN_REAL_ERL:-/opt/homebrew/bin/erl}")"
 export PATH="$(dirname "$REAL_REBAR3"):$(dirname "$REAL_ESCRIPT"):$(dirname "$REAL_ERL"):/usr/bin:/bin"
@@ -102,11 +102,14 @@ cat > "$RUN_ROOT/verify_runtime.escript" <<'ESCRIPT'
 main([Proof, Checkout, ProducerEbin, ExpectedSha, RunRoot]) ->
     {ok, Bytes} = file:read_file(Proof),
     Loaded = binary_to_term(Bytes, [safe]),
-    Modules = [rebar3_lfe, r3lfe_config, r3lfe_prv_compile,
+    Modules = [rebar3_lfe, r3lfe_compile_opts, r3lfe_config, r3lfe_prv_compile,
                r3lfe_dependency_scanner, r3lfe_compiler_mod,
                r3lfe_compile_worker, r3lfe_incremental, r3lfe_package],
+    {rebar3_lfe, RebarPath, _} = lists:keyfind(rebar3_lfe, 1, Loaded),
+    Checkout = filename:dirname(filename:dirname(RebarPath)),
     lists:foreach(fun(M) -> verify(M, Loaded, Checkout, ProducerEbin, RunRoot) end, Modules),
-    io:format("plugin_source_sha=~ts loaded_modules=~p md5=matched~n", [ExpectedSha, Modules]).
+    io:format("plugin_source_sha=~ts plugin_checkout=~ts loaded_modules=~p md5=matched~n",
+              [ExpectedSha, Checkout, Modules]).
 verify(Module, Loaded, Checkout, ProducerEbin, RunRoot) ->
     {Module, LoadedPath, LoadedMd5} = lists:keyfind(Module, 1, Loaded),
     CheckoutBeam = filename:join([Checkout, "ebin", atom_to_list(Module) ++ ".beam"]),
@@ -126,32 +129,56 @@ ESCRIPT
 worker_lines() { grep -E 'Compiling src/.*\.lfe' "$1" || true; }
 worker_count() { worker_lines "$1" | wc -l | tr -d ' '; }
 assert_candidate_runtime() {
-    local dir="$1" label="$2" proof="$1/$2-runtime-proof.term" gitdir checkout matches=0 module
+    local dir="$1" label="$2" proof="$1/$2-runtime-proof.term" checkout module
     local expression="(: file write_file \"$proof\" (: erlang term_to_binary (list"
-    for module in rebar3_lfe r3lfe_config r3lfe_prv_compile r3lfe_dependency_scanner \
+    for module in rebar3_lfe r3lfe_compile_opts r3lfe_config r3lfe_prv_compile r3lfe_dependency_scanner \
                   r3lfe_compiler_mod r3lfe_compile_worker r3lfe_incremental r3lfe_package; do
         expression="$expression (tuple '$module (: code which '$module) (: $module module_info 'md5))"
     done
     expression="$expression)))"
     run_rebar "$dir" "$label-runtime-attribution" lfe eval "$expression"
     [ -f "$proof" ] || fail "$label runtime proof term missing"
-    while IFS= read -r -d '' gitdir; do
-        checkout="$(dirname "$gitdir")"
-        if [ "$(basename "$checkout")" = rebar3_lfe ]; then matches=$((matches + 1)); fi
-    done < <(find "$dir/_build" \( -type d -o -type f \) -name .git -print0)
-    [ "$matches" -eq 1 ] || fail "$label expected one local plugin checkout, found $matches"
-    [ "$(git -C "$checkout" rev-parse HEAD^{commit})" = "$SOURCE_SHA" ] || fail "$label plugin checkout pin mismatch"
-    [ -z "$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)" ] || fail "$label plugin checkout is dirty"
     new_log "$label-loaded-module-proof"
     /bin/bash "$LAUNCHER" "$RUN_ROOT" "$OWNER" "$SOURCE_DIR" "$SOURCE_BRANCH" \
         "$SOURCE_SHA" "$MANIFEST" "$RUN_ROOT" "$label-loaded-module-proof" -- \
-        "$REAL_ESCRIPT" "$RUN_ROOT/verify_runtime.escript" "$proof" "$checkout" \
+        "$REAL_ESCRIPT" "$RUN_ROOT/verify_runtime.escript" "$proof" \
         "$PLUGIN_EBIN" "$SOURCE_SHA" "$RUN_ROOT" > "$LOG" 2>&1 || fail "$label loaded-module proof failed"
+    checkout="$(grep '^plugin_source_sha=' "$LOG" | sed 's/.*plugin_checkout=//' | awk '{print $1}')"
+    [ -n "$checkout" ] || fail "$label runtime proof omitted its loaded checkout"
+    case "$checkout" in "$dir/_build/"*) ;; *) fail "$label loaded checkout escaped consumer _build" ;; esac
+    [ "$(git -C "$checkout" rev-parse HEAD^{commit})" = "$SOURCE_SHA" ] || fail "$label plugin checkout pin mismatch"
+    [ -z "$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)" ] || fail "$label plugin checkout is dirty"
     grep -Fq "plugin_source_sha=$SOURCE_SHA" "$LOG" || fail "$label runtime pin proof missing"
     echo "RUNTIME-ATTRIBUTION $label checkout=$checkout log=$LOG"
 }
+capture_snapshot() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import hashlib, json, os, sys
+out, *paths = sys.argv[1:]
+rows = []
+for path in paths:
+    st = os.stat(path)
+    with open(path, "rb") as stream:
+        digest = hashlib.sha256(stream.read()).hexdigest()
+    rows.append({"path": path, "sha256": digest, "mtime_ns": st.st_mtime_ns})
+with open(out, "w") as stream:
+    json.dump(rows, stream)
+PY
+}
+assert_snapshot() {
+    python3 - "$1" <<'PY'
+import hashlib, json, os, sys
+for expected in json.load(open(sys.argv[1])):
+    st = os.stat(expected["path"])
+    with open(expected["path"], "rb") as stream:
+        actual = {"path": expected["path"], "sha256": hashlib.sha256(stream.read()).hexdigest(), "mtime_ns": st.st_mtime_ns}
+    assert actual == expected, (expected, actual)
+PY
+}
 run_case() {
-    local dir="$1" app="$2" label="$3" relative="$4" expected="$5" cold_log count provider_line consumer_line
+    local dir="$1" app="$2" label="$3" relative="$4" expected="$5" cold_log count provider_line consumer_line snapshot_key beam source
+    if [ "$expected" = noop ]; then snapshot_key="${label%-noop}";
+    else snapshot_key="${label%-cold}"; fi
     run_escript "$dir" "$label-discovery" "$RUN_ROOT/discover_sources.escript" \
         "$PLUGIN_EBIN" "$dir/src"
     local discovery_log="$LOG" discovered_consumer discovered_provider
@@ -160,9 +187,18 @@ run_case() {
     [ -n "$discovered_consumer" ] && [ -n "$discovered_provider" ] || fail "$label discovery omitted a source"
     [ "$discovered_consumer" -lt "$discovered_provider" ] || fail "$label fixture is not reverse-discovery"
     echo "DISCOVERY $label consumer-before-provider log=$discovery_log"
+    run_escript "$dir" "$label-config-pin" "$SCRIPT_DIR/template_config.escript" \
+        assert-pin "$dir/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
     run_rebar "$dir" "$label" compile; cold_log="$LOG"; count="$(worker_count "$cold_log")"
+    beam="$dir/_build/default/lib/$app/ebin/a_consumer.beam"
+    source="$dir/src/$relative"
     if [ "$expected" = noop ]; then
         [ "$count" -eq 0 ] || fail "$label expected no workers, got $count"
+        assert_snapshot "$RUN_ROOT/logs/$snapshot_key-before-noop.json"
+        run_escript "$dir" "$label-runtime" "$RUN_ROOT/read_value.escript" \
+            "$dir/_build/default/lib/$app/ebin"
+        grep -Fq 'module=a_consumer value=901' "$LOG" || fail "$label macro runtime result mismatch"
+        echo "RUNTIME $label value=901 log=$LOG"
     else
         [ "$count" -gt 0 ] || fail "$label selected no app workers"
         provider_line="$(grep -n -F 'Compiling src/z_provider.lfe' "$cold_log" | head -n 1 | cut -d: -f1)"
@@ -171,12 +207,13 @@ run_case() {
         [ "$provider_line" -lt "$consumer_line" ] || fail "$label compiled provider after consumer"
         worker_lines "$cold_log" > "$RUN_ROOT/logs/$label-workers.txt"
         echo "WORKERS $label count=$count order=$RUN_ROOT/logs/$label-workers.txt"
+        run_escript "$dir" "$label-cold-runtime" "$RUN_ROOT/read_value.escript" \
+            "$dir/_build/default/lib/$app/ebin"
+        grep -Fq 'module=a_consumer value=901' "$LOG" || fail "$label cold product value mismatch"
+        echo "COLD-PRODUCT $label value=901 log=$LOG"
+        capture_snapshot "$RUN_ROOT/logs/$snapshot_key-before-noop.json" "$source" "$beam"
         assert_candidate_runtime "$dir" "$label"
     fi
-    new_log "$label-runtime"
-    /bin/bash "$LAUNCHER" "$RUN_ROOT" "$OWNER" "$SOURCE_DIR" "$SOURCE_BRANCH" "$SOURCE_SHA" "$MANIFEST" "$dir" "$label-runtime" -- "$REAL_ESCRIPT" "$RUN_ROOT/read_value.escript" "$dir/_build/default/lib/$app/ebin" > "$LOG" 2>&1 || fail "$label runtime failed"
-    grep -Fq 'module=a_consumer value=901' "$LOG" || fail "$label macro runtime result mismatch"
-    echo "RUNTIME $label value=901 log=$LOG"
 }
 for mode in flat mixed; do
     dir="$RUN_ROOT/$mode"
