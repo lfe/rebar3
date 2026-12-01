@@ -214,7 +214,7 @@ ESCRIPT
     run_escript "$ROOT" "value-$3" "$ROOT/value.escript" "$1" "$2" "$3"
 }
 runtime_oracle() {
-    local dir="$1" label="$2" proof checkout found=0
+    local dir="$1" label="$2" profile="${3:-default}" proof checkout
     proof="$dir/$label-runtime-proof.term"
     local expression
     expression="$(cat <<'LFE'
@@ -231,19 +231,19 @@ runtime_oracle() {
        (tuple 'r3lfe_incremental (: code which 'r3lfe_incremental) (: r3lfe_incremental module_info 'md5)))))
 LFE
 )"
-    OPTIONS_E2E_PROOF="$proof" run_rebar "$dir" "$label-runtime-attribution" lfe eval "$expression"
-    while IFS= read -r -d '' path; do
-        if [ "$(basename "$(dirname "$path")")" = rebar3_lfe ]; then checkout="$(dirname "$path")"; found=$((found+1)); fi
-    done < <(find "$dir/_build" -name .git -prune -print0 2>/dev/null)
-    [ "$found" -eq 1 ] || { echo "$label expected one candidate checkout, got $found" >&2; return 1; }
-    [ "$(git -C "$checkout" rev-parse --verify HEAD^{commit})" = "$SHA" ]
-    [ -z "$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)" ]
+    if [ "$profile" = test ]; then
+        OPTIONS_E2E_PROOF="$proof" run_rebar "$dir" "$label-runtime-attribution" as test lfe eval "$expression"
+    else
+        OPTIONS_E2E_PROOF="$proof" run_rebar "$dir" "$label-runtime-attribution" lfe eval "$expression"
+    fi
     cat > "$ROOT/runtime.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
-main([Proof, Candidate, Checkout, Root]) ->
+main([Proof, Candidate, Root]) ->
     {ok, Bytes} = file:read_file(Proof), Loaded = binary_to_term(Bytes, [safe]),
+    {rebar3_lfe, RebarPath, _} = lists:keyfind(rebar3_lfe, 1, Loaded),
+    Checkout = filename:dirname(filename:dirname(RebarPath)),
     [check(M, Loaded, Candidate, Checkout, Root) || M <- [rebar3_lfe,r3lfe_config,r3lfe_compile_opts,r3lfe_compiler_mod,r3lfe_prv_compile,r3lfe_compile_worker,r3lfe_dependency_scanner,r3lfe_incremental]],
-    io:format("runtime modules match exact candidate checkout~n").
+    io:format("checkout=~ts~nruntime modules match exact candidate checkout~n", [Checkout]).
 check(M, Loaded, Candidate, Checkout, Root) ->
     {M, Path, Md5} = lists:keyfind(M,1,Loaded),
     {ok,{M,Actual}} = beam_lib:md5(Path),
@@ -252,12 +252,20 @@ check(M, Loaded, Candidate, Checkout, Root) ->
     true = (filename:absname(Path) =:= filename:join([Checkout,"ebin",atom_to_list(M)++".beam"])),
     true = lists:prefix(filename:absname(Root)++"/",filename:absname(Path)).
 ESCRIPT
-    run_escript "$dir" "$label-runtime-check" "$ROOT/runtime.escript" "$proof" "$PLUGIN_EBIN" "$checkout" "$ROOT"
+    run_escript "$dir" "$label-runtime-check" "$ROOT/runtime.escript" "$proof" "$PLUGIN_EBIN" "$ROOT"
+    checkout="$(awk -F= '/^checkout=/{print substr($0,10)}' "$LOG" | tail -n 1)"
+    [ -n "$checkout" ]
+    case "$checkout" in "$dir"/*) ;; *) echo "$label loaded candidate checkout escaped consumer root" >&2; return 1 ;; esac
+    [ "$(git -C "$checkout" rev-parse --verify HEAD^{commit})" = "$SHA" ]
+    [ -z "$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)" ]
+}
+semantic_pin() {
+    run_escript "$ROOT" "$2-semantic-pin" "$SCRIPT_DIR/template_config.escript" assert-pin "$1/rebar.config" "$URL" "$SHA"
 }
 exercise() {
     local dir="$1" kind="$2" old="$3" new="$4" first="$5" second="$6" name="$7" snap beam child before child_before
     write_app "$dir" "$kind" "$old"; input_snapshot "$dir" "$dir/inputs.json"; snap="$dir/inputs.json"
-    run_escript "$ROOT" "$name-semantic-pin" "$SCRIPT_DIR/template_config.escript" assert-pin "$dir/rebar.config" "$URL" "$SHA"
+    semantic_pin "$dir" "$name"
     run_rebar "$dir" "$name-cold" compile; grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
     [ "$(count_workers "$COMPILE_LOG")" -gt 0 ]
     grep -Fq 'Compiling src/local.lfe' "$COMPILE_LOG"
@@ -358,6 +366,8 @@ grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
 NO_HOOK_BEAM="$(beam_path "$NO_HOOK" main)"; [ -f "$NO_HOOK_BEAM" ]
 value_oracle "$NO_HOOK_BEAM" main 901
 compile_info_has "$NO_HOOK_BEAM" debug_info present
+semantic_pin "$NO_HOOK" no-hook
+runtime_oracle "$NO_HOOK" no-hook
 python3 - "$NO_HOOK/rebar.config" "$NO_HOOK/include/z" "$NO_HOOK/include/a" <<'PY'
 from pathlib import Path
 import sys
@@ -413,6 +423,8 @@ DEFAULT_BEAM="$PROFILE/build-alt/default/lib/options_probe/ebin/main.beam"; [ -f
 debug_oracle "$DEFAULT_BEAM" main no
 value_oracle "$DEFAULT_BEAM" main 42
 grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+semantic_pin "$PROFILE" profile-default
+runtime_oracle "$PROFILE" profile-default
 NATIVE_META="$PROFILE/build-alt/default/lib/options_probe/.rebar3/r3lfe_compiler_mod/source.dag"
 [ -f "$NATIVE_META" ]
 rm -- "$NATIVE_META"
@@ -428,6 +440,8 @@ TEST_BEAM="$PROFILE/build-alt/test/lib/options_probe/ebin/main.beam"; [ -f "$TES
 grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
 debug_oracle "$TEST_BEAM" main yes
 value_oracle "$TEST_BEAM" main 42
+semantic_pin "$PROFILE" profile-test
+runtime_oracle "$PROFILE" profile-test test
 test_after="$(beam_state "$TEST_BEAM")"
 run_rebar "$PROFILE" profile-default-return compile
 [ "$(count_workers "$COMPILE_LOG")" -eq 0 ]
@@ -456,6 +470,8 @@ CONFIG1 = lists:keystore(lfe_opts, 1, CONFIG, {lfe_opts, [Flag]}).
 CONFIG_SCRIPT
 run_rebar "$SCRIPT_APP" evaluated-config-debug compile
 SCRIPT_BEAM="$(beam_path "$SCRIPT_APP" main)"; [ -f "$SCRIPT_BEAM" ]
+semantic_pin "$SCRIPT_APP" evaluated-config
+runtime_oracle "$SCRIPT_APP" evaluated-config
 debug_oracle "$SCRIPT_BEAM" main yes
 printf '%s\n' 'no-debug' > "$SCRIPT_APP/option.flag"
 run_rebar "$SCRIPT_APP" evaluated-config-no-debug compile
@@ -471,6 +487,8 @@ write_option_app "$TRANSFORM" '[debug_info]'
 input_snapshot "$TRANSFORM" "$TRANSFORM/inputs.json"
 run_rebar "$TRANSFORM" transform-baseline compile
 TRANSFORM_BEAM="$(beam_path "$TRANSFORM" main)"; [ -f "$TRANSFORM_BEAM" ]
+semantic_pin "$TRANSFORM" transform
+runtime_oracle "$TRANSFORM" transform
 transform_before="$(beam_state "$TRANSFORM_BEAM")"
 python3 - "$TRANSFORM/rebar.config" <<'PY'
 from pathlib import Path
@@ -532,6 +550,8 @@ APP_B_BEAM="$UMBRELLA/_build/default/lib/app_b/ebin/main.beam"
 [ -f "$APP_A_BEAM" ] && [ -f "$APP_B_BEAM" ]
 assert_umbrella_sources "$COMPILE_LOG" cold
 debug_oracle "$APP_A_BEAM" main yes; debug_oracle "$APP_B_BEAM" main yes
+semantic_pin "$UMBRELLA" umbrella
+runtime_oracle "$UMBRELLA" umbrella
 app_b_before="$(beam_state "$APP_B_BEAM")"
 printf '%s\n' '{lfe_opts, [no_debug_info]}.' > "$UMBRELLA/apps/app_a/rebar.config"
 run_rebar "$UMBRELLA" umbrella-one-app-option-change compile
