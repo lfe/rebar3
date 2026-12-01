@@ -380,7 +380,8 @@ run_case() {
 # A native extra-source consumer must validate first identities across the
 # complete app source universe without adding foreign files to its output.
 EXTRA_SCOPE="$RUN_ROOT/extra-source-scope"
-mkdir -p "$EXTRA_SCOPE/src" "$EXTRA_SCOPE/src-extra" "$EXTRA_SCOPE/test-support"
+mkdir -p "$EXTRA_SCOPE/src" "$EXTRA_SCOPE/src-extra" \
+    "$EXTRA_SCOPE/test-support" "$EXTRA_SCOPE/include" "$EXTRA_SCOPE/priv"
 cat > "$EXTRA_SCOPE/src/z_provider.lfe" <<'EXTRA_PROVIDER'
 (defmodule z_provider (export-macro literal))
 (defmacro literal () 901)
