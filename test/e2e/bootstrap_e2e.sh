@@ -450,7 +450,8 @@ grep -Fq 'src-extra/not-present.lfe' "$LOG" || \
     fail "warm native missing-first diagnostic omitted the configured entry"
 
 NATIVE_AMBIGUOUS="$RUN_ROOT/native-ambiguous-main-extra"
-mkdir -p "$NATIVE_AMBIGUOUS/src" "$NATIVE_AMBIGUOUS/src-extra"
+mkdir -p "$NATIVE_AMBIGUOUS/src" "$NATIVE_AMBIGUOUS/src-extra" \
+    "$NATIVE_AMBIGUOUS/include" "$NATIVE_AMBIGUOUS/priv"
 cat > "$NATIVE_AMBIGUOUS/src/bootstrap_native_ambiguous_e2e.app.src" <<'NATIVE_AMBIG_APP'
 {application, bootstrap_native_ambiguous_e2e,
  [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
