@@ -734,7 +734,8 @@ selected_cache_root_survives_registry_change(Config) ->
     DagLabel = "selected-cache-root",
     G = rebar_compiler_dag:init(SelectedCacheRoot, r3lfe_compiler_mod, DagLabel, []),
     try
-        {{[], [Source]}, SnapshotOpts} = r3lfe_compiler_mod:needed_files(
+        {{[], SnapshotOpts}, {{[], [Source]}, SnapshotOpts}} =
+            r3lfe_compiler_mod:needed_files(
             G, [Source], [{".beam", OutA}], AppA),
         _ = r3lfe_compiler_mod:context(AppB),
         ?assertEqual(OtherCacheRoot,
