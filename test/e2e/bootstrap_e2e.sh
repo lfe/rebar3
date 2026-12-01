@@ -100,7 +100,7 @@ main([Ebin, SourceDir]) ->
 ESCRIPT
 cat > "$RUN_ROOT/verify_runtime.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
-main([Proof, Checkout, ProducerEbin, ExpectedSha, RunRoot]) ->
+main([Proof, ProducerEbin, ExpectedSha, RunRoot]) ->
     {ok, Bytes} = file:read_file(Proof),
     Loaded = binary_to_term(Bytes, [safe]),
     Modules = [rebar3_lfe, r3lfe_compile_opts, r3lfe_config, r3lfe_prv_compile,
