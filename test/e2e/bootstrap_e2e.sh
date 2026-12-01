@@ -97,8 +97,59 @@ main([Ebin, SourceDir]) ->
     Files = r3lfe_package:discover_files(SourceDir),
     lists:foreach(fun(File) -> io:format("DISCOVERED ~ts~n", [File]) end, Files).
 ESCRIPT
+cat > "$RUN_ROOT/verify_runtime.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([Proof, Checkout, ProducerEbin, ExpectedSha, RunRoot]) ->
+    {ok, Bytes} = file:read_file(Proof),
+    Loaded = binary_to_term(Bytes, [safe]),
+    Modules = [rebar3_lfe, r3lfe_config, r3lfe_prv_compile,
+               r3lfe_dependency_scanner, r3lfe_compiler_mod,
+               r3lfe_compile_worker, r3lfe_incremental, r3lfe_package],
+    lists:foreach(fun(M) -> verify(M, Loaded, Checkout, ProducerEbin, RunRoot) end, Modules),
+    io:format("plugin_source_sha=~ts loaded_modules=~p md5=matched~n", [ExpectedSha, Modules]).
+verify(Module, Loaded, Checkout, ProducerEbin, RunRoot) ->
+    {Module, LoadedPath, LoadedMd5} = lists:keyfind(Module, 1, Loaded),
+    CheckoutBeam = filename:join([Checkout, "ebin", atom_to_list(Module) ++ ".beam"]),
+    ProducerBeam = filename:join(ProducerEbin, atom_to_list(Module) ++ ".beam"),
+    {ok, {Module, CheckoutMd5}} = beam_lib:md5(CheckoutBeam),
+    {ok, {Module, ProducerMd5}} = beam_lib:md5(ProducerBeam),
+    true = (LoadedMd5 =:= CheckoutMd5),
+    true = (LoadedMd5 =:= ProducerMd5),
+    true = (filename:absname(LoadedPath) =:= filename:absname(CheckoutBeam)),
+    true = within(LoadedPath, RunRoot),
+    io:format("module=~p loaded=~ts md5=matched~n", [Module, LoadedPath]).
+within(Path, Parent) ->
+    AbsPath = filename:absname(Path),
+    AbsParent = filename:absname(Parent),
+    lists:prefix(AbsParent ++ "/", AbsPath).
+ESCRIPT
 worker_lines() { grep -E 'Compiling src/.*\.lfe' "$1" || true; }
 worker_count() { worker_lines "$1" | wc -l | tr -d ' '; }
+assert_candidate_runtime() {
+    local dir="$1" label="$2" proof="$1/$2-runtime-proof.term" gitdir checkout matches=0 module
+    local expression="(: file write_file \"$proof\" (: erlang term_to_binary (list"
+    for module in rebar3_lfe r3lfe_config r3lfe_prv_compile r3lfe_dependency_scanner \
+                  r3lfe_compiler_mod r3lfe_compile_worker r3lfe_incremental r3lfe_package; do
+        expression="$expression (tuple '$module (: code which '$module) (: $module module_info 'md5))"
+    done
+    expression="$expression)))"
+    run_rebar "$dir" "$label-runtime-attribution" lfe eval "$expression"
+    [ -f "$proof" ] || fail "$label runtime proof term missing"
+    while IFS= read -r -d '' gitdir; do
+        checkout="$(dirname "$gitdir")"
+        if [ "$(basename "$checkout")" = rebar3_lfe ]; then matches=$((matches + 1)); fi
+    done < <(find "$dir/_build" \( -type d -o -type f \) -name .git -print0)
+    [ "$matches" -eq 1 ] || fail "$label expected one local plugin checkout, found $matches"
+    [ "$(git -C "$checkout" rev-parse HEAD^{commit})" = "$SOURCE_SHA" ] || fail "$label plugin checkout pin mismatch"
+    [ -z "$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)" ] || fail "$label plugin checkout is dirty"
+    new_log "$label-loaded-module-proof"
+    /bin/bash "$LAUNCHER" "$RUN_ROOT" "$OWNER" "$SOURCE_DIR" "$SOURCE_BRANCH" \
+        "$SOURCE_SHA" "$MANIFEST" "$RUN_ROOT" "$label-loaded-module-proof" -- \
+        "$REAL_ESCRIPT" "$RUN_ROOT/verify_runtime.escript" "$proof" "$checkout" \
+        "$PLUGIN_EBIN" "$SOURCE_SHA" "$RUN_ROOT" > "$LOG" 2>&1 || fail "$label loaded-module proof failed"
+    grep -Fq "plugin_source_sha=$SOURCE_SHA" "$LOG" || fail "$label runtime pin proof missing"
+    echo "RUNTIME-ATTRIBUTION $label checkout=$checkout log=$LOG"
+}
 run_case() {
     local dir="$1" app="$2" label="$3" relative="$4" expected="$5" cold_log count provider_line consumer_line
     run_escript "$dir" "$label-discovery" "$RUN_ROOT/discover_sources.escript" \
@@ -120,6 +171,7 @@ run_case() {
         [ "$provider_line" -lt "$consumer_line" ] || fail "$label compiled provider after consumer"
         worker_lines "$cold_log" > "$RUN_ROOT/logs/$label-workers.txt"
         echo "WORKERS $label count=$count order=$RUN_ROOT/logs/$label-workers.txt"
+        assert_candidate_runtime "$dir" "$label"
     fi
     new_log "$label-runtime"
     /bin/bash "$LAUNCHER" "$RUN_ROOT" "$OWNER" "$SOURCE_DIR" "$SOURCE_BRANCH" "$SOURCE_SHA" "$MANIFEST" "$dir" "$label-runtime" -- "$REAL_ESCRIPT" "$RUN_ROOT/read_value.escript" "$dir/_build/default/lib/$app/ebin" > "$LOG" 2>&1 || fail "$label runtime failed"
