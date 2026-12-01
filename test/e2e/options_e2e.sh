@@ -314,7 +314,7 @@ p=Path(sys.argv[1]); s=p.read_text(); s=s.replace('{lfe_opts, []}.\n','',1); s +
 PY
 run_rebar "$NO_HOOK" no-hook-cold compile
 grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
-NO_HOOK_BEAM="$(beam_path "$NO_HOOK" main)"; [ -f "$NO_HOOK_BEAM"]
+NO_HOOK_BEAM="$(beam_path "$NO_HOOK" main)"; [ -f "$NO_HOOK_BEAM" ]
 value_oracle "$NO_HOOK_BEAM" main 901
 compile_info_has "$NO_HOOK_BEAM" debug_info present
 python3 - "$NO_HOOK/rebar.config" "$NO_HOOK/z" "$NO_HOOK/a" <<'PY'
@@ -354,10 +354,10 @@ cat >> "$PROFILE/rebar.config" <<'CONFIG'
 {profiles, [{test, [{lfe_opts, [debug_info]}]}]}.
 CONFIG
 run_rebar "$PROFILE" profile-test-cold as test compile
-TEST_BEAM="$PROFILE/build-alt/test/lib/options_probe/ebin/main.beam"; [ -f "$TEST_BEAM"]
+TEST_BEAM="$PROFILE/build-alt/test/lib/options_probe/ebin/main.beam"; [ -f "$TEST_BEAM" ]
 debug_oracle "$TEST_BEAM" main yes
 run_rebar "$PROFILE" profile-default-cold compile
-DEFAULT_BEAM="$PROFILE/build-alt/default/lib/options_probe/ebin/main.beam"; [ -f "$DEFAULT_BEAM"]
+DEFAULT_BEAM="$PROFILE/build-alt/default/lib/options_probe/ebin/main.beam"; [ -f "$DEFAULT_BEAM" ]
 debug_oracle "$DEFAULT_BEAM" main no
 NATIVE_META="$PROFILE/build-alt/default/lib/options_probe/.rebar3/r3lfe_compiler_mod/source.dag"
 [ -f "$NATIVE_META" ]
@@ -387,7 +387,7 @@ CONFIG = case file:read_file("option.flag") of
 end.
 CONFIG_SCRIPT
 run_rebar "$SCRIPT_APP" evaluated-config-debug compile
-SCRIPT_BEAM="$(beam_path "$SCRIPT_APP" main)"; [ -f "$SCRIPT_BEAM"]
+SCRIPT_BEAM="$(beam_path "$SCRIPT_APP" main)"; [ -f "$SCRIPT_BEAM" ]
 debug_oracle "$SCRIPT_BEAM" main yes
 printf '%s\n' 'no-debug' > "$SCRIPT_APP/option.flag"
 run_rebar "$SCRIPT_APP" evaluated-config-no-debug compile
@@ -399,7 +399,7 @@ printf 'PASS evaluated config script option change invalidates actual beam\n'
 TRANSFORM="$ROOT/consumers/failed-transform"
 write_option_app "$TRANSFORM" '[debug_info]'
 run_rebar "$TRANSFORM" transform-baseline compile
-TRANSFORM_BEAM="$(beam_path "$TRANSFORM" main)"; [ -f "$TRANSFORM_BEAM"]
+TRANSFORM_BEAM="$(beam_path "$TRANSFORM" main)"; [ -f "$TRANSFORM_BEAM" ]
 transform_before="$(beam_state "$TRANSFORM_BEAM")"
 python3 - "$TRANSFORM/rebar.config" <<'PY'
 from pathlib import Path
