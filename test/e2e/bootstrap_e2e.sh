@@ -347,6 +347,7 @@ PROFILE="$RUN_ROOT/profile-only"
 write_project "$PROFILE" bootstrap_profile_e2e a_consumer.lfe
 mkdir -p "$PROFILE/src-extra"
 mv "$PROFILE/src/a_consumer.lfe" "$PROFILE/src-extra/a_consumer.lfe"
+mv "$PROFILE/src/bootstrap_profile_e2e.app.src" "$PROFILE/src-extra/bootstrap_profile_e2e.app.src"
 write_config "$PROFILE" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
     '{src_dirs, ["src-extra"]}.' \
     '{profiles, [{alpha, [{lfe_first_files, ["src/z_provider.lfe"]}]}, {beta, [{lfe_first_files, ["src-extra/a_consumer.lfe"]}]}]}.' "" ""
@@ -363,6 +364,7 @@ capture_snapshot "$RUN_ROOT/logs/profile-only-before-noop.json" \
 assert_candidate_runtime "$PROFILE" profile-only-cold as alpha,beta
 run_rebar "$PROFILE" profile-default-output compile
 [ "$(worker_count "$LOG")" -gt 0 ] || fail "default profile output isolation selected no workers"
+assert_population "$LOG" src/z_provider.lfe src-extra/a_consumer.lfe
 DEFAULT_PROFILE_EBIN="$PROFILE/_build/default/lib/bootstrap_profile_e2e/ebin"
 [ -f "$DEFAULT_PROFILE_EBIN/a_consumer.beam" ] || fail "default profile output was not emitted"
 [ "$DEFAULT_PROFILE_EBIN" != "$PROFILE_EBIN" ] || fail "profile/default outputs aliased"
@@ -743,7 +745,7 @@ PROFILE_COMPOSITION="$RUN_ROOT/profile-composition"
 mkdir -p "$PROFILE_COMPOSITION/src" "$PROFILE_COMPOSITION/src-extra" \
     "$PROFILE_COMPOSITION/include-a" "$PROFILE_COMPOSITION/include-b" \
     "$PROFILE_COMPOSITION/include" "$PROFILE_COMPOSITION/priv"
-cat > "$PROFILE_COMPOSITION/src/bootstrap_profile_composition_e2e.app.src" <<'APPSRC'
+cat > "$PROFILE_COMPOSITION/src-extra/bootstrap_profile_composition_e2e.app.src" <<'APPSRC'
 {application, bootstrap_profile_composition_e2e,
  [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
 APPSRC
