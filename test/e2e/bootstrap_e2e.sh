@@ -670,7 +670,8 @@ run_rebar "$SELECTED" selected-both-noop compile
 run_value "$SELECTED" bootstrap_selected_e2e selected-both-noop 903
 
 exercise_composition() {
-    local mode="$1" app="$2" rel="$3" dir="$RUN_ROOT/composition-$mode"
+    local mode="$1" app="$2" rel="$3"
+    local dir="$RUN_ROOT/composition-$mode"
     local consumer_dir leaf root ebin entries source_snapshot beam_snapshot
     local root_rel leaf_rel provider_source_snapshot provider_beam_snapshot stable_inputs
     write_project "$dir" "$app" "$rel"
