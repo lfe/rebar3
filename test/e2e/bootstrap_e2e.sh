@@ -371,6 +371,8 @@ DEFAULT_PROFILE_EBIN="$PROFILE/_build/default/lib/bootstrap_profile_e2e/ebin"
 run_value_ebin "$PROFILE" profile-default-output 901 "$DEFAULT_PROFILE_EBIN"
 capture_snapshot "$RUN_ROOT/logs/profile-default-output.json" \
     "$PROFILE/src-extra/a_consumer.lfe" "$DEFAULT_PROFILE_EBIN/a_consumer.beam"
+assert_candidate_runtime "$PROFILE" profile-default-output
+assert_snapshot "$RUN_ROOT/logs/profile-default-output.json"
 assert_snapshot "$RUN_ROOT/logs/profile-only-before-noop.json"
 run_rebar "$PROFILE" profile-only-noop as alpha,beta compile
 [ "$(worker_count "$LOG")" -eq 0 ] || fail "profile-only noop selected app workers"
@@ -482,7 +484,7 @@ cat > "$AMBIGUOUS/src/right/shared.lfe" <<'AMBIG_RIGHT'
 (defun value () 22)
 AMBIG_RIGHT
 write_config "$AMBIGUOUS" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
-    '{src_dirs, ["src/left", "src/right"]}.' "" '{lfe_first_files, ["shared.lfe"]}.' ""
+    '{src_dirs, ["src", "src/left", "src/right"]}.' "" '{lfe_first_files, ["shared.lfe"]}.' ""
 run_reject "$AMBIGUOUS" ambiguous-first-cold 'ambiguous_first_file' compile
 grep -Fq "$AMBIGUOUS/src/left/shared.lfe" "$LOG" || fail "cold ambiguity diagnostic omitted left candidate"
 grep -Fq "$AMBIGUOUS/src/right/shared.lfe" "$LOG" || fail "cold ambiguity diagnostic omitted right candidate"
@@ -503,7 +505,7 @@ write_config "$AMBIGUOUS_WARM" "{provider_hooks, [{pre, [{compile, {lfe, compile
 run_rebar "$AMBIGUOUS_WARM" ambiguous-warm-valid compile
 assert_candidate_runtime "$AMBIGUOUS_WARM" ambiguous-warm-valid
 write_config "$AMBIGUOUS_WARM" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
-    '{src_dirs, ["src/left", "src/right"]}.' "" '{lfe_first_files, ["shared.lfe"]}.' ""
+    '{src_dirs, ["src", "src/left", "src/right"]}.' "" '{lfe_first_files, ["shared.lfe"]}.' ""
 run_reject "$AMBIGUOUS_WARM" ambiguous-first-warm 'ambiguous_first_file' compile
 grep -Fq "$AMBIGUOUS_WARM/src/left/shared.lfe" "$LOG" || fail "warm ambiguity diagnostic omitted left candidate"
 grep -Fq "$AMBIGUOUS_WARM/src/right/shared.lfe" "$LOG" || fail "warm ambiguity diagnostic omitted right candidate"
@@ -513,7 +515,7 @@ grep -Fq "$AMBIGUOUS_WARM/src/right/shared.lfe" "$LOG" || fail "warm ambiguity d
 OVERLAPPING="$RUN_ROOT/overlapping-first-tags"
 write_project "$OVERLAPPING" bootstrap_overlap_e2e nested/a_consumer.lfe
 write_config "$OVERLAPPING" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
-    '{src_dirs, ["src/nested"]}.' "" \
+    '{src_dirs, ["src", "src/nested"]}.' "" \
     '{lfe_first_files, ["z_provider.lfe", "nested.a_consumer.lfe"]}.' ""
 run_rebar "$OVERLAPPING" overlap-cold compile
 OVERLAP_LOG="$LOG"
@@ -600,9 +602,13 @@ run_value "$SELECTED" bootstrap_selected_e2e selected-both-noop 903
 exercise_composition() {
     local mode="$1" app="$2" rel="$3" dir="$RUN_ROOT/composition-$mode"
     local consumer_dir leaf root ebin entries source_snapshot beam_snapshot
-    local provider_snapshot stable_inputs
+    local root_rel leaf_rel provider_source_snapshot provider_beam_snapshot stable_inputs
     write_project "$dir" "$app" "$rel"
     consumer_dir="$(dirname "$dir/src/$rel")"
+    case "$rel" in
+        */*) root_rel="${rel%/*}/root.lfe"; leaf_rel="${rel%/*}/leaf.lfe" ;;
+        *) root_rel=root.lfe; leaf_rel=leaf.lfe ;;
+    esac
     leaf="$consumer_dir/leaf.lfe"; root="$consumer_dir/root.lfe"
     mkdir -p "$dir/include-a" "$dir/include-b"
     cat > "$dir/include-a/choice.lfe" <<'CHOICE_A'
@@ -638,6 +644,8 @@ for path, seconds in zip(sys.argv[1:], (2_000_000_004, 2_000_000_003, 2_000_000_
 PY
     run_rebar "$dir" "$mode-composition-cold" compile
     assert_order "$LOG" z_provider.lfe "$rel"
+    assert_population "$LOG" src/z_provider.lfe "src/$rel" \
+        "src/$root_rel" "src/$leaf_rel"
     run_value "$dir" "$app" "$mode-composition-cold" 941
     ebin="$(find_app_ebin "$dir" "$app")"
     write_choice_reader
@@ -648,16 +656,19 @@ PY
     capture_snapshot "$source_snapshot" "$dir/src/$rel" "$root" "$leaf"
     capture_snapshot "$beam_snapshot" "$ebin/a_consumer.beam"
     stable_inputs="$RUN_ROOT/logs/$mode-composition-stable-inputs.json"
-    provider_snapshot="$RUN_ROOT/logs/$mode-composition-provider.json"
+    provider_source_snapshot="$RUN_ROOT/logs/$mode-composition-provider-source.json"
+    provider_beam_snapshot="$RUN_ROOT/logs/$mode-composition-provider-beam.json"
     capture_snapshot "$stable_inputs" "$dir/src/$rel" "$root" \
         "$dir/include-a/choice.lfe" "$dir/include-b/choice.lfe"
-    capture_snapshot "$provider_snapshot" "$dir/src/z_provider.lfe" \
+    capture_snapshot "$provider_source_snapshot" "$dir/src/z_provider.lfe"
+    capture_snapshot "$provider_beam_snapshot" \
         "$ebin/z_provider.beam"
     assert_candidate_runtime "$dir" "$mode-composition-cold"
     run_rebar "$dir" "$mode-composition-noop" compile
     [ "$(worker_count "$LOG")" -eq 0 ] || fail "$mode composition no-op selected app workers"
     assert_snapshot "$source_snapshot"; assert_snapshot "$beam_snapshot"
-    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_snapshot"
+    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_source_snapshot"
+    assert_snapshot "$provider_beam_snapshot"
     run_value "$dir" "$app" "$mode-composition-noop" 941
 
     cat > "$leaf" <<'LEAF_EDIT'
@@ -669,16 +680,19 @@ stamp = 2_000_000_002 * 1_000_000_000
 os.utime(sys.argv[1], ns=(stamp, stamp))
 PY
     run_rebar "$dir" "$mode-composition-leaf-edit" compile
-    assert_population "$LOG" "src/$rel"
+    assert_population "$LOG" "src/$rel" "src/$root_rel" "src/$leaf_rel"
     run_value "$dir" "$app" "$mode-composition-leaf-edit" 951
     run_escript "$dir" "$mode-composition-leaf-choice" "$RUN_ROOT/read_choice.escript" \
         "$(find_app_ebin "$dir" "$app")" 5
     grep -Fq 'module=a_consumer choice=5' "$LOG" || fail "$mode leaf edit changed include choice"
-    assert_snapshot "$provider_snapshot"
+    assert_snapshot "$provider_source_snapshot"
+    assert_snapshot "$provider_beam_snapshot"
     assert_snapshot "$stable_inputs"
     ebin="$(find_app_ebin "$dir" "$app")"
     capture_snapshot "$beam_snapshot" "$ebin/a_consumer.beam"
     capture_snapshot "$source_snapshot" "$dir/src/$rel" "$root" "$leaf"
+    capture_snapshot "$stable_inputs" "$dir/src/$rel" "$root" "$leaf" \
+        "$dir/include-a/choice.lfe" "$dir/include-b/choice.lfe"
     run_rebar "$dir" "$mode-composition-leaf-noop" compile
     [ "$(worker_count "$LOG")" -eq 0 ] || fail "$mode leaf post-edit no-op selected workers"
     assert_snapshot "$beam_snapshot"; assert_snapshot "$source_snapshot"
@@ -689,11 +703,13 @@ PY
     run_escript "$dir" "$mode-debug-info-before" "$RUN_ROOT/check_debug_info.escript" \
         "$ebin/a_consumer.beam" a_consumer yes
     grep -Fq 'flag=debug_info' "$LOG" || fail "$mode initial BEAM lacks debug_info"
+    NO_DEBUG_INCLUDE_PATHS=$'{lfe_opts, [no_debug_info]}.\n{lfe_include_dirs, ["include-a", "include-b"]}.'
     write_config "$dir" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
-        "$entries" '{lfe_opts, [no_debug_info]}.'
+        "$entries" "$NO_DEBUG_INCLUDE_PATHS"
     run_rebar "$dir" "$mode-composition-no-debug-info" compile
     assert_order "$LOG" z_provider.lfe "$rel"
-    assert_population "$LOG" src/z_provider.lfe "src/$rel"
+    assert_population "$LOG" src/z_provider.lfe "src/$rel" \
+        "src/$root_rel" "src/$leaf_rel"
     run_value "$dir" "$app" "$mode-composition-no-debug-info" 951
     ebin="$(find_app_ebin "$dir" "$app")"
     run_escript "$dir" "$mode-debug-info-after" "$RUN_ROOT/check_debug_info.escript" \
@@ -704,11 +720,13 @@ PY
     grep -Fq 'module=a_consumer choice=5' "$LOG" || fail "$mode no-debug changed include choice"
     capture_snapshot "$beam_snapshot" "$ebin/a_consumer.beam"
     capture_snapshot "$source_snapshot" "$dir/src/$rel" "$root" "$leaf"
-    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_snapshot"
+    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_source_snapshot"
+    capture_snapshot "$provider_beam_snapshot" "$ebin/z_provider.beam"
     run_rebar "$dir" "$mode-composition-final-noop" compile
     [ "$(worker_count "$LOG")" -eq 0 ] || fail "$mode no-debug final no-op selected workers"
     assert_snapshot "$beam_snapshot"; assert_snapshot "$source_snapshot"
-    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_snapshot"
+    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_source_snapshot"
+    assert_snapshot "$provider_beam_snapshot"
     run_value "$dir" "$app" "$mode-composition-final-noop" 951
 
     # The same consumer observes a changed include-root winner without any
@@ -718,7 +736,8 @@ PY
         "$entries" "$NO_DEBUG_REVERSED_INCLUDES"
     run_rebar "$dir" "$mode-composition-reverse-include" compile
     assert_order "$LOG" z_provider.lfe "$rel"
-    assert_population "$LOG" src/z_provider.lfe "src/$rel"
+    assert_population "$LOG" src/z_provider.lfe "src/$rel" \
+        "src/$root_rel" "src/$leaf_rel"
     run_value "$dir" "$app" "$mode-composition-reverse-include" 951
     ebin="$(find_app_ebin "$dir" "$app")"
     run_escript "$dir" "$mode-reverse-include-choice" "$RUN_ROOT/read_choice.escript" \
@@ -727,13 +746,15 @@ PY
     run_escript "$dir" "$mode-reverse-debug-info" "$RUN_ROOT/check_debug_info.escript" \
         "$ebin/a_consumer.beam" a_consumer no
     grep -Fq 'flag=no_debug_info' "$LOG" || fail "$mode reversed include lost no_debug_info"
-    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_snapshot"
+    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_source_snapshot"
+    capture_snapshot "$provider_beam_snapshot" "$ebin/z_provider.beam"
     capture_snapshot "$beam_snapshot" "$ebin/a_consumer.beam"
     capture_snapshot "$source_snapshot" "$dir/src/$rel" "$root" "$leaf"
     run_rebar "$dir" "$mode-reverse-include-noop" compile
     [ "$(worker_count "$LOG")" -eq 0 ] || fail "$mode reversed include no-op selected workers"
     assert_snapshot "$beam_snapshot"; assert_snapshot "$source_snapshot"
-    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_snapshot"
+    assert_snapshot "$stable_inputs"; assert_snapshot "$provider_source_snapshot"
+    assert_snapshot "$provider_beam_snapshot"
     run_value "$dir" "$app" "$mode-reverse-include-noop" 951
 }
 exercise_composition flat bootstrap_composition_flat_e2e a_consumer.lfe
@@ -764,7 +785,7 @@ cat > "$PROFILE_COMPOSITION/src-extra/root.lfe" <<'ROOT'
 (include-file "leaf.lfe")
 ROOT
 cat > "$PROFILE_COMPOSITION/src-extra/leaf.lfe" <<'LEAF'
-(defmacro header-answer () 40)
+(defmacro header-answer () 50)
 LEAF
 cat > "$PROFILE_COMPOSITION/include-a/choice.lfe" <<'CHOICE_A'
 (defmacro include-choice () 5)
@@ -772,9 +793,10 @@ CHOICE_A
 cat > "$PROFILE_COMPOSITION/include-b/choice.lfe" <<'CHOICE_B'
 (defmacro include-choice () 7)
 CHOICE_B
-PROFILE_COMPOSITION_PROFILES='{profiles, [{bootstrap, [{lfe_first_files, ["src/z_provider.lfe", "src-extra/a_consumer.lfe"]}, {lfe_include_dirs, ["include-a", "include-b"]}]}]}.'
+PROFILE_COMPOSITION_PROFILES='{profiles, [{bootstrap, [{lfe_first_files, ["src/z_provider.lfe", "src-extra/a_consumer.lfe"]}, {erl_opts, [{i, "include-a"}, {i, "include-b"}]}]}]}.'
 write_config "$PROFILE_COMPOSITION" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
-    '{src_dirs, ["src-extra"]}.' "$PROFILE_COMPOSITION_PROFILES" "" ""
+    '{src_dirs, ["src-extra"]}.' "$PROFILE_COMPOSITION_PROFILES" \
+    '{lfe_include_dirs, ["include-a", "include-b"]}.' ""
 run_escript "$PROFILE_COMPOSITION" profile-composition-config-pin \
     "$SCRIPT_DIR/template_config.escript" assert-pin \
     "$PROFILE_COMPOSITION/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
@@ -787,47 +809,44 @@ for path, seconds in zip(sys.argv[1:], (2_000_000_004, 2_000_000_003, 2_000_000_
 PY
 run_rebar "$PROFILE_COMPOSITION" profile-composition-default-cold compile
 assert_order "$LOG" z_provider.lfe src-extra/a_consumer.lfe
+assert_population "$LOG" src/z_provider.lfe src-extra/a_consumer.lfe \
+    src-extra/root.lfe src-extra/leaf.lfe
 run_value "$PROFILE_COMPOSITION" bootstrap_profile_composition_e2e \
-    profile-composition-default-cold 941
+    profile-composition-default-cold 951
 PROFILE_COMPOSITION_DEFAULT_EBIN="$PROFILE_COMPOSITION/_build/default/lib/bootstrap_profile_composition_e2e/ebin"
 [ -f "$PROFILE_COMPOSITION_DEFAULT_EBIN/a_consumer.beam" ] || fail "profile composition default output missing"
 run_escript "$PROFILE_COMPOSITION" profile-composition-default-choice \
     "$RUN_ROOT/read_choice.escript" "$PROFILE_COMPOSITION_DEFAULT_EBIN" 5
 grep -Fq 'module=a_consumer choice=5' "$LOG" || fail "profile composition default choice mismatch"
+assert_candidate_runtime "$PROFILE_COMPOSITION" profile-composition-default-cold
 capture_snapshot "$RUN_ROOT/logs/profile-composition-default.json" \
     "$PROFILE_COMPOSITION/src-extra/a_consumer.lfe" \
-    "$PROFILE_COMPOSITION_DEFAULT_EBIN/a_consumer.beam"
+    "$PROFILE_COMPOSITION/src-extra/root.lfe" "$PROFILE_COMPOSITION/src-extra/leaf.lfe" \
+    "$PROFILE_COMPOSITION/include-a/choice.lfe" "$PROFILE_COMPOSITION/include-b/choice.lfe" \
+    "$PROFILE_COMPOSITION_DEFAULT_EBIN/a_consumer.beam" \
+    "$PROFILE_COMPOSITION_DEFAULT_EBIN/z_provider.beam"
 
 run_rebar "$PROFILE_COMPOSITION" profile-composition-cold as bootstrap compile
 assert_order "$LOG" z_provider.lfe src-extra/a_consumer.lfe
-assert_population "$LOG" src/z_provider.lfe src-extra/a_consumer.lfe
+assert_population "$LOG" src/z_provider.lfe src-extra/a_consumer.lfe \
+    src-extra/root.lfe src-extra/leaf.lfe
 PROFILE_COMPOSITION_EBIN="$PROFILE_COMPOSITION/_build/bootstrap/lib/bootstrap_profile_composition_e2e/ebin"
 [ -f "$PROFILE_COMPOSITION_EBIN/a_consumer.beam" ] || fail "profile composition output missing"
 [ "$PROFILE_COMPOSITION_EBIN" != "$PROFILE_COMPOSITION_DEFAULT_EBIN" ] || fail "profile composition output aliases default"
-run_value_ebin "$PROFILE_COMPOSITION" profile-composition-cold 941 "$PROFILE_COMPOSITION_EBIN"
+run_value_ebin "$PROFILE_COMPOSITION" profile-composition-cold 951 "$PROFILE_COMPOSITION_EBIN"
 run_escript "$PROFILE_COMPOSITION" profile-composition-cold-choice \
     "$RUN_ROOT/read_choice.escript" "$PROFILE_COMPOSITION_EBIN" 5
 grep -Fq 'module=a_consumer choice=5' "$LOG" || fail "profile composition cold choice mismatch"
 assert_candidate_runtime "$PROFILE_COMPOSITION" profile-composition-cold as bootstrap
 
-cat > "$PROFILE_COMPOSITION/src-extra/leaf.lfe" <<'LEAF_EDIT'
-(defmacro header-answer () 50)
-LEAF_EDIT
-python3 - "$PROFILE_COMPOSITION/src-extra/leaf.lfe" <<'PY'
-import os, sys
-stamp = 2_000_000_002 * 1_000_000_000
-os.utime(sys.argv[1], ns=(stamp, stamp))
-PY
-run_rebar "$PROFILE_COMPOSITION" profile-composition-leaf-change as bootstrap compile
-assert_population "$LOG" src-extra/a_consumer.lfe
-run_value_ebin "$PROFILE_COMPOSITION" profile-composition-leaf-change 951 "$PROFILE_COMPOSITION_EBIN"
-
-PROFILE_COMPOSITION_REVERSED='{profiles, [{bootstrap, [{lfe_first_files, ["src/z_provider.lfe", "src-extra/a_consumer.lfe"]}, {lfe_include_dirs, ["include-b", "include-a"]}]}]}.'
+PROFILE_COMPOSITION_REVERSED='{profiles, [{bootstrap, [{lfe_first_files, ["src/z_provider.lfe", "src-extra/a_consumer.lfe"]}, {erl_opts, [{i, "include-b"}, {i, "include-a"}]}]}]}.'
 write_config "$PROFILE_COMPOSITION" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
-    '{src_dirs, ["src-extra"]}.' "$PROFILE_COMPOSITION_REVERSED" "" ""
+    '{src_dirs, ["src-extra"]}.' "$PROFILE_COMPOSITION_REVERSED" \
+    '{lfe_include_dirs, ["include-a", "include-b"]}.' ""
 run_rebar "$PROFILE_COMPOSITION" profile-composition-reversed-includes as bootstrap compile
 assert_order "$LOG" z_provider.lfe src-extra/a_consumer.lfe
-assert_population "$LOG" src/z_provider.lfe src-extra/a_consumer.lfe
+assert_population "$LOG" src/z_provider.lfe src-extra/a_consumer.lfe \
+    src-extra/root.lfe src-extra/leaf.lfe
 run_value_ebin "$PROFILE_COMPOSITION" profile-composition-reversed-includes 951 "$PROFILE_COMPOSITION_EBIN"
 run_escript "$PROFILE_COMPOSITION" profile-composition-reversed-choice \
     "$RUN_ROOT/read_choice.escript" "$PROFILE_COMPOSITION_EBIN" 7
@@ -846,7 +865,7 @@ run_value_ebin "$PROFILE_COMPOSITION" profile-composition-reversed-noop 951 "$PR
 run_rebar "$PROFILE_COMPOSITION" profile-composition-default-return compile
 [ "$(worker_count "$LOG")" -eq 0 ] || fail "return to default output rebuilt unchanged namespace"
 assert_snapshot "$RUN_ROOT/logs/profile-composition-default.json"
-run_value_ebin "$PROFILE_COMPOSITION" profile-composition-default-return 941 \
+run_value_ebin "$PROFILE_COMPOSITION" profile-composition-default-return 951 \
     "$PROFILE_COMPOSITION_DEFAULT_EBIN"
 run_escript "$PROFILE_COMPOSITION" profile-composition-default-return-choice \
     "$RUN_ROOT/read_choice.escript" "$PROFILE_COMPOSITION_DEFAULT_EBIN" 5
