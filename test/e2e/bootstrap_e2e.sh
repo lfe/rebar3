@@ -65,12 +65,8 @@ write_project() {
     local dir="$1" app="$2" rel="$3" first_entry
     case "$rel" in */*) first_entry="src/$rel" ;; *) first_entry="$rel" ;; esac
     mkdir -p "$dir/src" "$dir/include" "$dir/priv" "$(dirname "$dir/src/$rel")"
-    cat > "$dir/rebar.config" <<REBAR
-{plugins, [{rebar3_lfe, {git, "$PLUGIN_URL", {ref, "$SOURCE_SHA"}}}]}.
-{deps, [{lfe, "2.2.2"}]}.
-{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}.
-{lfe_first_files, ["z_provider.lfe", "$first_entry"]}.
-REBAR
+    write_config "$dir" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+        "{lfe_first_files, [\"z_provider.lfe\", \"$first_entry\"]}." ""
     cat > "$dir/src/$app.app.src" <<APPSRC
 {application, $app, [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
 APPSRC
@@ -83,13 +79,93 @@ CONSUMER
 (defmacro literal () 901)
 PROVIDER
 }
-cat > "$RUN_ROOT/read_value.escript" <<'ESCRIPT'
+write_config() {
+    local dir="$1" hooks="$2" src_dirs="$3" profiles="$4" first_files="$5" lfe_opts="$6"
+    cat > "$dir/rebar.config" <<REBAR
+{plugins, [{rebar3_lfe, {git, "$PLUGIN_URL", {ref, "$SOURCE_SHA"}}}]}.
+{deps, [{lfe, "2.2.2"}]}.
+$hooks
+$src_dirs
+$profiles
+$first_files
+$lfe_opts
+REBAR
+    run_escript "$dir" semantic-config-pin "$SCRIPT_DIR/template_config.escript" \
+        assert-pin "$dir/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
+}
+write_values_reader() {
+    cat > "$RUN_ROOT/read_values.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
 main([Ebin]) ->
     true = code:add_patha(Ebin),
     {module, a_consumer} = code:load_file(a_consumer),
-    901 = a_consumer:value(),
-    io:format("module=a_consumer value=901~n").
+    {module, Left} = code:load_file(list_to_atom("left.shared")),
+    {module, Right} = code:load_file(list_to_atom("right.shared")),
+    io:format("consumer=~p left=~p right=~p~n",
+              [a_consumer:value(), apply(Left, value, []), apply(Right, value, [])]).
+ESCRIPT
+}
+write_bad_order_reader() {
+    cat > "$RUN_ROOT/read_bad_order.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([Ebin]) ->
+    true = code:add_patha(Ebin),
+    {module, a_consumer} = code:load_file(a_consumer),
+    try a_consumer:value() of
+        Value -> io:format("unexpected_value=~p~n", [Value]), halt(3)
+    catch
+        error:undef -> io:format("expected=undef~n");
+        exit:{undef, _} -> io:format("expected=undef~n")
+    end.
+ESCRIPT
+}
+write_debug_reader() {
+    cat > "$RUN_ROOT/check_debug_info.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([Beam, ModuleText, Wanted]) ->
+    Module = list_to_atom(ModuleText),
+    {ok, {Module, Chunks}} = beam_lib:chunks(Beam, [debug_info, compile_info]),
+    {debug_info_v1, Backend, Opaque} = proplists:get_value(debug_info, Chunks),
+    Abstract = Backend:debug_info(erlang_v1, Module, Opaque, []),
+    {ok, {Module, [{compile_info, Info}]}} = beam_lib:chunks(Beam, [compile_info]),
+    Options = proplists:get_value(options, Info),
+    [Flag] = [Opt || Opt <- Options, Opt =:= debug_info orelse Opt =:= no_debug_info],
+    case Wanted of
+        "yes" -> debug_info = Flag, {ok, Forms} = Abstract, true = Forms =/= [];
+        "no" -> no_debug_info = Flag, {error, missing} = Abstract
+    end,
+    io:format("module=~p debug_info=~p flag=~p~n",
+              [Module, Abstract =/= {error, missing}, Flag]).
+ESCRIPT
+}
+unique_workers() {
+    worker_lines "$1" | sed 's/^.*Compiling //' | LC_ALL=C sort -u
+}
+assert_population() {
+    local log="$1"; shift
+    local expected actual
+    expected="$(printf '%s\n' "$@" | LC_ALL=C sort -u)"
+    actual="$(unique_workers "$log")"
+    [ "$actual" = "$expected" ] || fail "worker population mismatch expected=[$expected] actual=[$actual] log=$log"
+    echo "POPULATION events=$(worker_count "$log") unique=$(printf '%s\n' "$actual" | wc -l | tr -d ' ') log=$log"
+}
+assert_order() {
+    local log="$1" previous=0 relative line; shift
+    for relative in "$@"; do
+        line="$(grep -n -F "Compiling src/$relative" "$log" | head -n 1 | cut -d: -f1)"
+        [ -n "$line" ] || fail "worker order omitted src/$relative log=$log"
+        [ "$line" -gt "$previous" ] || fail "worker order did not follow configured sequence at src/$relative log=$log"
+        previous="$line"
+    done
+}
+cat > "$RUN_ROOT/read_value.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([Ebin, ExpectedText]) ->
+    Expected = list_to_integer(ExpectedText),
+    true = code:add_patha(Ebin),
+    {module, a_consumer} = code:load_file(a_consumer),
+    Expected = a_consumer:value(),
+    io:format("module=a_consumer value=~p~n", [Expected]).
 ESCRIPT
 cat > "$RUN_ROOT/discover_sources.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
@@ -137,7 +213,8 @@ assert_candidate_runtime() {
         expression="$expression (tuple '$module (: code which '$module) (: $module module_info 'md5))"
     done
     expression="$expression)))"
-    run_rebar "$dir" "$label-runtime-attribution" lfe eval "$expression"
+    shift 2
+    run_rebar "$dir" "$label-runtime-attribution" "$@" lfe eval "$expression"
     [ -f "$proof" ] || fail "$label runtime proof term missing"
     new_log "$label-loaded-module-proof"
     /bin/bash "$LAUNCHER" "$RUN_ROOT" "$OWNER" "$SOURCE_DIR" "$SOURCE_BRANCH" \
@@ -152,8 +229,37 @@ assert_candidate_runtime() {
     grep -Fq "plugin_source_sha=$SOURCE_SHA" "$LOG" || fail "$label runtime pin proof missing"
     echo "RUNTIME-ATTRIBUTION $label checkout=$checkout log=$LOG"
 }
+find_app_ebin() {
+    local dir="$1" app="$2" beam
+    beam="$(find "$dir/_build" -type f -path "*/lib/$app/ebin/a_consumer.beam" -print -quit)"
+    [ -n "$beam" ] || fail "no a_consumer beam for $app under $dir/_build"
+    dirname "$beam"
+}
+run_value() {
+    local dir="$1" app="$2" label="$3" expected="$4" ebin
+    ebin="$(find_app_ebin "$dir" "$app")"
+    run_value_ebin "$dir" "$label" "$expected" "$ebin"
+}
+run_value_ebin() {
+    local dir="$1" label="$2" expected="$3" ebin="$4"
+    run_escript "$dir" "$label-runtime-value" "$RUN_ROOT/read_value.escript" "$ebin" "$expected"
+    grep -Fq "module=a_consumer value=$expected" "$LOG" || fail "$label runtime value mismatch"
+    echo "RUNTIME $label value=$expected log=$LOG"
+}
+run_reject() {
+    local dir="$1" label="$2" diagnostic="$3" status=0
+    shift 3
+    new_log "$label"
+    /bin/bash "$LAUNCHER" "$RUN_ROOT" "$OWNER" "$SOURCE_DIR" "$SOURCE_BRANCH" \
+        "$SOURCE_SHA" "$MANIFEST" "$dir" "$label" -- "$REAL_REBAR3" "$@" > "$LOG" 2>&1 || status=$?
+    echo "exit=$status" >> "$LOG"
+    [ "$status" -ne 0 ] || fail "$label unexpectedly succeeded"
+    grep -Fq "$diagnostic" "$LOG" || fail "$label diagnostic missing: $diagnostic"
+    [ "$(worker_count "$LOG")" -eq 0 ] || fail "$label started an LFE worker before rejection"
+    echo "EXPECTED-REJECT $label diagnostic=$diagnostic log=$LOG"
+}
 capture_snapshot() {
-    python3 - "$1" "$2" "$3" <<'PY'
+    python3 - "$@" <<'PY'
 import hashlib, json, os, sys
 out, *paths = sys.argv[1:]
 rows = []
@@ -196,10 +302,7 @@ run_case() {
     if [ "$expected" = noop ]; then
         [ "$count" -eq 0 ] || fail "$label expected no workers, got $count"
         assert_snapshot "$RUN_ROOT/logs/$snapshot_key-before-noop.json"
-        run_escript "$dir" "$label-runtime" "$RUN_ROOT/read_value.escript" \
-            "$dir/_build/default/lib/$app/ebin"
-        grep -Fq 'module=a_consumer value=901' "$LOG" || fail "$label macro runtime result mismatch"
-        echo "RUNTIME $label value=901 log=$LOG"
+        run_value "$dir" "$app" "$label" 901
     else
         [ "$count" -gt 0 ] || fail "$label selected no app workers"
         provider_line="$(grep -n -F 'Compiling src/z_provider.lfe' "$cold_log" | head -n 1 | cut -d: -f1)"
@@ -208,9 +311,7 @@ run_case() {
         [ "$provider_line" -lt "$consumer_line" ] || fail "$label compiled provider after consumer"
         worker_lines "$cold_log" > "$RUN_ROOT/logs/$label-workers.txt"
         echo "WORKERS $label count=$count order=$RUN_ROOT/logs/$label-workers.txt"
-        run_escript "$dir" "$label-cold-runtime" "$RUN_ROOT/read_value.escript" \
-            "$dir/_build/default/lib/$app/ebin"
-        grep -Fq 'module=a_consumer value=901' "$LOG" || fail "$label cold product value mismatch"
+        run_value "$dir" "$app" "$label-cold" 901
         echo "COLD-PRODUCT $label value=901 log=$LOG"
         capture_snapshot "$RUN_ROOT/logs/$snapshot_key-before-noop.json" "$source" "$beam"
         assert_candidate_runtime "$dir" "$label"
@@ -224,4 +325,366 @@ for mode in flat mixed; do
     run_case "$dir" "$app" "$mode-cold" "$rel" cold
     run_case "$dir" "$app" "$mode-noop" "$rel" noop
 done
+
+# Native evaluated profile bags, not a base-level stand-in: the first list is
+# supplied only by two active profiles and must retain alpha then beta order.
+PROFILE="$RUN_ROOT/profile-only"
+write_project "$PROFILE" bootstrap_profile_e2e a_consumer.lfe
+write_config "$PROFILE" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" \
+    '{profiles, [{alpha, [{lfe_first_files, ["z_provider.lfe"]}]}, {beta, [{lfe_first_files, ["a_consumer.lfe"]}]}]}.' "" ""
+run_escript "$PROFILE" profile-only-config-pin "$SCRIPT_DIR/template_config.escript" \
+    assert-pin "$PROFILE/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
+run_rebar "$PROFILE" profile-only-cold as alpha,beta compile
+PROFILE_LOG="$LOG"
+assert_order "$PROFILE_LOG" z_provider.lfe a_consumer.lfe
+assert_population "$PROFILE_LOG" src/z_provider.lfe src/a_consumer.lfe
+PROFILE_EBIN="$(find_app_ebin "$PROFILE" bootstrap_profile_e2e)"
+run_value_ebin "$PROFILE" profile-only-cold 901 "$PROFILE_EBIN"
+capture_snapshot "$RUN_ROOT/logs/profile-only-before-noop.json" \
+    "$PROFILE/src/a_consumer.lfe" "$PROFILE_EBIN/a_consumer.beam"
+assert_candidate_runtime "$PROFILE" profile-only-cold as alpha,beta
+run_rebar "$PROFILE" profile-default-output compile
+[ "$(worker_count "$LOG")" -gt 0 ] || fail "default profile output isolation selected no workers"
+assert_snapshot "$RUN_ROOT/logs/profile-only-before-noop.json"
+run_rebar "$PROFILE" profile-only-noop as alpha,beta compile
+[ "$(worker_count "$LOG")" -eq 0 ] || fail "profile-only noop selected app workers"
+assert_snapshot "$RUN_ROOT/logs/profile-only-before-noop.json"
+run_value_ebin "$PROFILE" profile-only-noop 901 "$PROFILE_EBIN"
+
+SINGLE_PROFILE="$RUN_ROOT/single-profile"
+write_project "$SINGLE_PROFILE" bootstrap_single_profile_e2e a_consumer.lfe
+write_config "$SINGLE_PROFILE" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" \
+    '{profiles, [{bootstrap, [{lfe_first_files, ["z_provider.lfe", "a_consumer.lfe"]}]}]}.' "" ""
+run_rebar "$SINGLE_PROFILE" single-profile-cold as bootstrap compile
+assert_order "$LOG" z_provider.lfe a_consumer.lfe
+assert_population "$LOG" src/z_provider.lfe src/a_consumer.lfe
+run_value "$SINGLE_PROFILE" bootstrap_single_profile_e2e single-profile-cold 901
+assert_candidate_runtime "$SINGLE_PROFILE" single-profile-cold as bootstrap
+run_rebar "$SINGLE_PROFILE" single-profile-noop as bootstrap compile
+[ "$(worker_count "$LOG")" -eq 0 ] || fail "single custom profile no-op selected workers"
+run_value "$SINGLE_PROFILE" bootstrap_single_profile_e2e single-profile-noop 901
+
+DEFAULT_PROFILE="$RUN_ROOT/default-plus-profiles"
+write_project "$DEFAULT_PROFILE" bootstrap_profiles_e2e a_consumer.lfe
+write_config "$DEFAULT_PROFILE" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" \
+    '{profiles, [{alpha, [{lfe_first_files, ["a_consumer.lfe"]}]}, {beta, [{lfe_first_files, ["a_consumer.lfe"]}]}]}.' \
+    '{lfe_first_files, ["z_provider.lfe"]}.' ""
+run_rebar "$DEFAULT_PROFILE" default-multi-profile-cold as alpha,beta compile
+assert_order "$LOG" z_provider.lfe a_consumer.lfe
+assert_population "$LOG" src/z_provider.lfe src/a_consumer.lfe
+run_value "$DEFAULT_PROFILE" bootstrap_profiles_e2e default-multi-profile-cold 901
+assert_candidate_runtime "$DEFAULT_PROFILE" default-multi-profile-cold as alpha,beta
+run_rebar "$DEFAULT_PROFILE" default-multi-profile-noop as alpha,beta compile
+[ "$(worker_count "$LOG")" -eq 0 ] || fail "default and profile append no-op selected workers"
+run_value "$DEFAULT_PROFILE" bootstrap_profiles_e2e default-multi-profile-noop 901
+
+# Distinct same-basename nested sources keep their dotted package identities.
+# Exact AppDir and absolute spellings take precedence; dotted logical aliases
+# are deduplicated to one original source in the configured first phase.
+IDENTITIES="$RUN_ROOT/mixed-identities"
+write_project "$IDENTITIES" bootstrap_identities_e2e a_consumer.lfe
+mkdir -p "$IDENTITIES/src/left" "$IDENTITIES/src/right"
+cat > "$IDENTITIES/src/left/shared.lfe" <<'LEFT'
+(defmodule left.shared (export (value 0)))
+(defun value () 11)
+LEFT
+cat > "$IDENTITIES/src/right/shared.lfe" <<'RIGHT'
+(defmodule right.shared (export (value 0)))
+(defun value () 22)
+RIGHT
+write_config "$IDENTITIES" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+    "{lfe_first_files, [\"$IDENTITIES/src/z_provider.lfe\", \"right.shared.lfe\", \"src/a_consumer.lfe\", \"left.shared.lfe\", \"z_provider.lfe\"]}." ""
+run_escript "$IDENTITIES" identities-config-pin "$SCRIPT_DIR/template_config.escript" \
+    assert-pin "$IDENTITIES/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
+run_rebar "$IDENTITIES" identities-cold compile
+IDENTITIES_LOG="$LOG"
+assert_order "$IDENTITIES_LOG" z_provider.lfe right/shared.lfe a_consumer.lfe left/shared.lfe
+assert_population "$IDENTITIES_LOG" src/z_provider.lfe src/right/shared.lfe \
+    src/a_consumer.lfe src/left/shared.lfe
+run_value "$IDENTITIES" bootstrap_identities_e2e identities-cold 901
+IDENTITIES_EBIN="$(find_app_ebin "$IDENTITIES" bootstrap_identities_e2e)"
+write_values_reader
+run_escript "$IDENTITIES" identities-values "$RUN_ROOT/read_values.escript" "$IDENTITIES_EBIN"
+grep -Fq 'consumer=901 left=11 right=22' "$LOG" || fail "same-basename dotted identities returned wrong values"
+assert_candidate_runtime "$IDENTITIES" identities-cold
+run_rebar "$IDENTITIES" identities-noop compile
+[ "$(worker_count "$LOG")" -eq 0 ] || fail "identity no-op selected app workers"
+
+# Preserve the ordinary empty-list case and reject invalid entries before an
+# app worker on both cold and already-warm output trees.
+EMPTY="$RUN_ROOT/empty-first-files"
+write_project "$EMPTY" bootstrap_empty_e2e a_consumer.lfe
+cat > "$EMPTY/src/a_consumer.lfe" <<'EMPTY_LFE'
+(defmodule a_consumer (export (value 0)))
+(defun value () 42)
+EMPTY_LFE
+write_config "$EMPTY" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+    '{lfe_first_files, []}.' ""
+run_rebar "$EMPTY" empty-first-files-cold compile
+run_value "$EMPTY" bootstrap_empty_e2e empty-first-files-cold 42
+assert_candidate_runtime "$EMPTY" empty-first-files-cold
+run_rebar "$EMPTY" empty-first-files-noop compile
+[ "$(worker_count "$LOG")" -eq 0 ] || fail "empty first-files no-op selected app workers"
+
+MISSING_COLD="$RUN_ROOT/missing-first-cold"
+write_project "$MISSING_COLD" bootstrap_missing_cold_e2e a_consumer.lfe
+write_config "$MISSING_COLD" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+    '{lfe_first_files, ["missing.lfe"]}.' ""
+run_reject "$MISSING_COLD" missing-first-cold 'first_file_not_found' compile
+grep -Fq 'missing.lfe' "$LOG" || fail "cold missing-first diagnostic omitted configured entry"
+
+MISSING_WARM="$RUN_ROOT/missing-first-warm"
+write_project "$MISSING_WARM" bootstrap_missing_warm_e2e a_consumer.lfe
+run_rebar "$MISSING_WARM" missing-first-warm-valid compile
+run_value "$MISSING_WARM" bootstrap_missing_warm_e2e missing-first-warm-valid 901
+assert_candidate_runtime "$MISSING_WARM" missing-first-warm-valid
+write_config "$MISSING_WARM" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+    '{lfe_first_files, ["missing.lfe"]}.' ""
+run_reject "$MISSING_WARM" missing-first-warm-invalid 'first_file_not_found' compile
+grep -Fq 'missing.lfe' "$LOG" || fail "warm missing-first diagnostic omitted configured entry"
+
+AMBIGUOUS="$RUN_ROOT/ambiguous-first-files"
+write_project "$AMBIGUOUS" bootstrap_ambiguous_e2e a_consumer.lfe
+mkdir -p "$AMBIGUOUS/src/left" "$AMBIGUOUS/src/right"
+cat > "$AMBIGUOUS/src/left/shared.lfe" <<'AMBIG_LEFT'
+(defmodule left.shared (export (value 0)))
+(defun value () 11)
+AMBIG_LEFT
+cat > "$AMBIGUOUS/src/right/shared.lfe" <<'AMBIG_RIGHT'
+(defmodule right.shared (export (value 0)))
+(defun value () 22)
+AMBIG_RIGHT
+write_config "$AMBIGUOUS" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
+    '{src_dirs, ["src/left", "src/right"]}.' "" '{lfe_first_files, ["shared.lfe"]}.' ""
+run_reject "$AMBIGUOUS" ambiguous-first-cold 'ambiguous_first_file' compile
+grep -Fq "$AMBIGUOUS/src/left/shared.lfe" "$LOG" || fail "cold ambiguity diagnostic omitted left candidate"
+grep -Fq "$AMBIGUOUS/src/right/shared.lfe" "$LOG" || fail "cold ambiguity diagnostic omitted right candidate"
+
+AMBIGUOUS_WARM="$RUN_ROOT/ambiguous-first-warm"
+write_project "$AMBIGUOUS_WARM" bootstrap_ambiguous_warm_e2e a_consumer.lfe
+mkdir -p "$AMBIGUOUS_WARM/src/left" "$AMBIGUOUS_WARM/src/right"
+cat > "$AMBIGUOUS_WARM/src/left/shared.lfe" <<'AMBIG_WARM_LEFT'
+(defmodule left.shared (export (value 0)))
+(defun value () 11)
+AMBIG_WARM_LEFT
+cat > "$AMBIGUOUS_WARM/src/right/shared.lfe" <<'AMBIG_WARM_RIGHT'
+(defmodule right.shared (export (value 0)))
+(defun value () 22)
+AMBIG_WARM_RIGHT
+write_config "$AMBIGUOUS_WARM" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+    '{lfe_first_files, []}.' ""
+run_rebar "$AMBIGUOUS_WARM" ambiguous-warm-valid compile
+assert_candidate_runtime "$AMBIGUOUS_WARM" ambiguous-warm-valid
+write_config "$AMBIGUOUS_WARM" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
+    '{src_dirs, ["src/left", "src/right"]}.' "" '{lfe_first_files, ["shared.lfe"]}.' ""
+run_reject "$AMBIGUOUS_WARM" ambiguous-first-warm 'ambiguous_first_file' compile
+grep -Fq "$AMBIGUOUS_WARM/src/left/shared.lfe" "$LOG" || fail "warm ambiguity diagnostic omitted left candidate"
+grep -Fq "$AMBIGUOUS_WARM/src/right/shared.lfe" "$LOG" || fail "warm ambiguity diagnostic omitted right candidate"
+
+# A first source discovered through overlapping roots retains one original
+# root tag in the actual manual sequential phase.
+OVERLAPPING="$RUN_ROOT/overlapping-first-tags"
+write_project "$OVERLAPPING" bootstrap_overlap_e2e nested/a_consumer.lfe
+write_config "$OVERLAPPING" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." \
+    '{src_dirs, ["src/nested"]}.' "" \
+    '{lfe_first_files, ["z_provider.lfe", "nested.a_consumer.lfe"]}.' ""
+run_rebar "$OVERLAPPING" overlap-cold compile
+OVERLAP_LOG="$LOG"
+assert_order "$OVERLAP_LOG" z_provider.lfe nested/a_consumer.lfe
+PROVIDER_EVENTS="$(grep -F 'Compiling src/z_provider.lfe' "$OVERLAP_LOG" | wc -l | tr -d ' ')"
+CONSUMER_EVENTS="$(grep -F 'Compiling src/nested/a_consumer.lfe' "$OVERLAP_LOG" | wc -l | tr -d ' ')"
+[ "$PROVIDER_EVENTS" -eq "$CONSUMER_EVENTS" ] || fail "overlapping source tags duplicated the selected consumer in its ordered phase"
+run_value "$OVERLAPPING" bootstrap_overlap_e2e overlap-cold 901
+assert_candidate_runtime "$OVERLAPPING" overlap-cold
+
+# The no-hook single explicit compile phase is a real negative control: with
+# configured consumer-before-provider order its just-produced BEAM calls an
+# unavailable runtime function, so value observation must be undef.
+NO_HOOK="$RUN_ROOT/no-hook-wrong-order"
+write_project "$NO_HOOK" bootstrap_no_hook_e2e a_consumer.lfe
+write_config "$NO_HOOK" "" "" "" \
+    '{lfe_first_files, ["a_consumer.lfe", "z_provider.lfe"]}.' ""
+run_rebar "$NO_HOOK" no-hook-wrong-order compile
+NO_HOOK_LOG="$LOG"
+assert_order "$NO_HOOK_LOG" a_consumer.lfe z_provider.lfe
+write_bad_order_reader
+NO_HOOK_EBIN="$(find_app_ebin "$NO_HOOK" bootstrap_no_hook_e2e)"
+run_escript "$NO_HOOK" no-hook-wrong-order-product "$RUN_ROOT/read_bad_order.escript" "$NO_HOOK_EBIN"
+grep -Fq 'expected=undef' "$LOG" || fail "wrong-order no-hook consumer did not fail with undef"
+assert_candidate_runtime "$NO_HOOK" no-hook-wrong-order
+
+# One changed listed consumer does not force its unchanged listed provider.
+# When both selected first files change, the configured order still wins.
+SELECTED="$RUN_ROOT/selected-first-changes"
+write_project "$SELECTED" bootstrap_selected_e2e a_consumer.lfe
+run_rebar "$SELECTED" selected-cold compile
+assert_order "$LOG" z_provider.lfe a_consumer.lfe
+assert_population "$LOG" src/z_provider.lfe src/a_consumer.lfe
+run_value "$SELECTED" bootstrap_selected_e2e selected-cold 901
+assert_candidate_runtime "$SELECTED" selected-cold
+SELECTED_EBIN="$(find_app_ebin "$SELECTED" bootstrap_selected_e2e)"
+capture_snapshot "$RUN_ROOT/logs/selected-provider-before-one.json" \
+    "$SELECTED/src/z_provider.lfe" "$SELECTED_EBIN/z_provider.beam"
+cat > "$SELECTED/src/a_consumer.lfe" <<'CONSUMER_ONE'
+(defmodule a_consumer (export (value 0)))
+(defun value () (z_provider:literal))
+;; one listed first source changed
+CONSUMER_ONE
+python3 - "$SELECTED/src/a_consumer.lfe" <<'PY'
+import os, sys
+stamp = 2_000_001_000 * 1_000_000_000
+os.utime(sys.argv[1], ns=(stamp, stamp))
+PY
+capture_snapshot "$RUN_ROOT/logs/selected-one-source.json" "$SELECTED/src/a_consumer.lfe"
+run_rebar "$SELECTED" selected-one-change compile
+assert_population "$LOG" src/a_consumer.lfe
+assert_snapshot "$RUN_ROOT/logs/selected-provider-before-one.json"
+assert_snapshot "$RUN_ROOT/logs/selected-one-source.json"
+run_value "$SELECTED" bootstrap_selected_e2e selected-one-change 901
+run_rebar "$SELECTED" selected-one-noop compile
+[ "$(worker_count "$LOG")" -eq 0 ] || fail "one-selected no-op ran app workers"
+run_value "$SELECTED" bootstrap_selected_e2e selected-one-noop 901
+cat > "$SELECTED/src/z_provider.lfe" <<'PROVIDER_BOTH'
+(defmodule z_provider (export-macro literal))
+(defmacro literal () 903)
+PROVIDER_BOTH
+cat > "$SELECTED/src/a_consumer.lfe" <<'CONSUMER_BOTH'
+(defmodule a_consumer (export (value 0)))
+(defun value () (z_provider:literal))
+;; both listed first sources changed
+CONSUMER_BOTH
+python3 - "$SELECTED/src/z_provider.lfe" "$SELECTED/src/a_consumer.lfe" <<'PY'
+import os, sys
+for path, seconds in zip(sys.argv[1:], (2_000_001_001, 2_000_001_002)):
+    stamp = seconds * 1_000_000_000
+    os.utime(path, ns=(stamp, stamp))
+PY
+capture_snapshot "$RUN_ROOT/logs/selected-both-sources.json" \
+    "$SELECTED/src/z_provider.lfe" "$SELECTED/src/a_consumer.lfe"
+run_rebar "$SELECTED" selected-both-change compile
+assert_order "$LOG" z_provider.lfe a_consumer.lfe
+assert_population "$LOG" src/z_provider.lfe src/a_consumer.lfe
+assert_snapshot "$RUN_ROOT/logs/selected-both-sources.json"
+run_value "$SELECTED" bootstrap_selected_e2e selected-both-change 903
+run_rebar "$SELECTED" selected-both-noop compile
+[ "$(worker_count "$LOG")" -eq 0 ] || fail "both-selected no-op ran app workers"
+run_value "$SELECTED" bootstrap_selected_e2e selected-both-noop 903
+
+exercise_composition() {
+    local mode="$1" app="$2" rel="$3" dir="$RUN_ROOT/composition-$mode"
+    local consumer_dir leaf root ebin entries source_snapshot beam_snapshot consumer_snapshot
+    write_project "$dir" "$app" "$rel"
+    consumer_dir="$(dirname "$dir/src/$rel")"
+    leaf="$consumer_dir/leaf.lfe"; root="$consumer_dir/root.lfe"
+    cat > "$leaf" <<'LEAF'
+(defmacro header-answer () 40)
+LEAF
+    cat > "$root" <<'ROOT'
+(include-file "leaf.lfe")
+ROOT
+    cat > "$dir/src/$rel" <<'CONSUMER'
+(include-file "root.lfe")
+(defmodule a_consumer (export (value 0)))
+(defun value () (+ (z_provider:literal) (header-answer)))
+CONSUMER
+    if [[ "$rel" == */* ]]; then entries="{lfe_first_files, [\"z_provider.lfe\", \"src/$rel\"]}.";
+    else entries="{lfe_first_files, [\"z_provider.lfe\", \"$rel\"]}."; fi
+    write_config "$dir" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" "$entries" ""
+    run_escript "$dir" "$mode-composition-pin" "$SCRIPT_DIR/template_config.escript" \
+        assert-pin "$dir/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
+    run_rebar "$dir" "$mode-composition-cold" compile
+    assert_order "$LOG" z_provider.lfe "$rel"
+    run_value "$dir" "$app" "$mode-composition-cold" 941
+    ebin="$(find_app_ebin "$dir" "$app")"
+    source_snapshot="$RUN_ROOT/logs/$mode-composition-sources.json"
+    beam_snapshot="$RUN_ROOT/logs/$mode-composition-beam.json"
+    consumer_snapshot="$RUN_ROOT/logs/$mode-composition-consumer.json"
+    capture_snapshot "$source_snapshot" "$dir/src/$rel" "$root" "$leaf"
+    capture_snapshot "$beam_snapshot" "$ebin/a_consumer.beam"
+    capture_snapshot "$consumer_snapshot" "$dir/src/$rel"
+    assert_candidate_runtime "$dir" "$mode-composition-cold"
+    run_rebar "$dir" "$mode-composition-noop" compile
+    [ "$(worker_count "$LOG")" -eq 0 ] || fail "$mode composition no-op selected app workers"
+    assert_snapshot "$source_snapshot"; assert_snapshot "$beam_snapshot"
+    run_value "$dir" "$app" "$mode-composition-noop" 941
+
+    cat > "$leaf" <<'LEAF_EDIT'
+(defmacro header-answer () 50)
+LEAF_EDIT
+    python3 - "$leaf" <<'PY'
+import os, sys
+stamp = 2_000_001_100 * 1_000_000_000
+os.utime(sys.argv[1], ns=(stamp, stamp))
+PY
+    run_rebar "$dir" "$mode-composition-leaf-edit" compile
+    [ "$(worker_count "$LOG")" -gt 0 ] || fail "$mode leaf edit selected no workers"
+    grep -Fq "Compiling src/$rel" "$LOG" || fail "$mode leaf edit omitted unchanged consumer"
+    run_value "$dir" "$app" "$mode-composition-leaf-edit" 951
+    assert_snapshot "$consumer_snapshot"
+    ebin="$(find_app_ebin "$dir" "$app")"
+    capture_snapshot "$beam_snapshot" "$ebin/a_consumer.beam"
+    capture_snapshot "$source_snapshot" "$dir/src/$rel" "$root" "$leaf"
+    run_rebar "$dir" "$mode-composition-leaf-noop" compile
+    [ "$(worker_count "$LOG")" -eq 0 ] || fail "$mode leaf post-edit no-op selected workers"
+    assert_snapshot "$beam_snapshot"; assert_snapshot "$source_snapshot"
+    run_value "$dir" "$app" "$mode-composition-leaf-noop" 951
+
+    write_debug_reader
+    ebin="$(find_app_ebin "$dir" "$app")"
+    run_escript "$dir" "$mode-debug-info-before" "$RUN_ROOT/check_debug_info.escript" \
+        "$ebin/a_consumer.beam" a_consumer yes
+    grep -Fq 'flag=debug_info' "$LOG" || fail "$mode initial BEAM lacks debug_info"
+    write_config "$dir" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+        "$entries" '{lfe_opts, [no_debug_info]}.'
+    run_rebar "$dir" "$mode-composition-no-debug-info" compile
+    [ "$(worker_count "$LOG")" -gt 0 ] || fail "$mode option-only metadata change selected no workers"
+    grep -Fq "Compiling src/$rel" "$LOG" || fail "$mode option-only build omitted consumer"
+    run_value "$dir" "$app" "$mode-composition-no-debug-info" 951
+    ebin="$(find_app_ebin "$dir" "$app")"
+    run_escript "$dir" "$mode-debug-info-after" "$RUN_ROOT/check_debug_info.escript" \
+        "$ebin/a_consumer.beam" a_consumer no
+    grep -Fq 'flag=no_debug_info' "$LOG" || fail "$mode no_debug_info BEAM still has debug info"
+    capture_snapshot "$beam_snapshot" "$ebin/a_consumer.beam"
+    run_rebar "$dir" "$mode-composition-final-noop" compile
+    [ "$(worker_count "$LOG")" -eq 0 ] || fail "$mode no-debug final no-op selected workers"
+    assert_snapshot "$beam_snapshot"
+    run_value "$dir" "$app" "$mode-composition-final-noop" 951
+}
+exercise_composition flat bootstrap_composition_flat_e2e a_consumer.lfe
+exercise_composition mixed bootstrap_composition_mixed_e2e nested/a_consumer.lfe
+
+# Reversing include-root search order selects the other real macro file and
+# changes the selected consumer's result without changing source identities.
+INCLUDE_ORDER="$RUN_ROOT/include-root-order"
+write_project "$INCLUDE_ORDER" bootstrap_include_order_e2e a_consumer.lfe
+mkdir -p "$INCLUDE_ORDER/include-a" "$INCLUDE_ORDER/include-b"
+cat > "$INCLUDE_ORDER/include-a/choice.lfe" <<'CHOICE_A'
+(defmacro include-choice () 5)
+CHOICE_A
+cat > "$INCLUDE_ORDER/include-b/choice.lfe" <<'CHOICE_B'
+(defmacro include-choice () 7)
+CHOICE_B
+cat > "$INCLUDE_ORDER/src/a_consumer.lfe" <<'INCLUDE_CONSUMER'
+(include-file "choice.lfe")
+(defmodule a_consumer (export (value 0)))
+(defun value () (+ (z_provider:literal) (include-choice)))
+INCLUDE_CONSUMER
+run_escript "$INCLUDE_ORDER" include-order-config-pin "$SCRIPT_DIR/template_config.escript" \
+    assert-pin "$INCLUDE_ORDER/rebar.config" "$PLUGIN_URL" "$SOURCE_SHA"
+write_config "$INCLUDE_ORDER" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+    '{lfe_first_files, ["z_provider.lfe", "a_consumer.lfe"]}.' \
+    '{lfe_include_dirs, ["include-a", "include-b"]}.'
+run_rebar "$INCLUDE_ORDER" include-root-a-first compile
+assert_order "$LOG" z_provider.lfe a_consumer.lfe
+run_value "$INCLUDE_ORDER" bootstrap_include_order_e2e include-root-a-first 906
+assert_candidate_runtime "$INCLUDE_ORDER" include-root-a-first
+write_config "$INCLUDE_ORDER" "{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}." "" "" \
+    '{lfe_first_files, ["z_provider.lfe", "a_consumer.lfe"]}.' \
+    '{lfe_include_dirs, ["include-b", "include-a"]}.'
+run_rebar "$INCLUDE_ORDER" include-root-b-first compile
+[ "$(worker_count "$LOG")" -gt 0 ] || fail "reversed include roots did not rebuild consumer"
+grep -Fq 'Compiling src/a_consumer.lfe' "$LOG" || fail "reversed include roots omitted consumer"
+run_value "$INCLUDE_ORDER" bootstrap_include_order_e2e include-root-b-first 908
+
+printf 'PASS full S04 first-file order, identity, selection, and composition matrix\n'
 printf 'PASS flat and mixed remote-macro bootstrap order/value/no-op\nPIN %s\nROOT %s\n' "$SOURCE_SHA" "$RUN_ROOT"
