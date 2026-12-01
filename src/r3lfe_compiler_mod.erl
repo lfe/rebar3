@@ -138,17 +138,20 @@ needed_files(G, FoundFiles, _OutMappings, AppInfo) ->
                      native_final_opts(AppInfo, Source, EbinDir), BaseContext,
                      r3lfe_incremental:options_fingerprint(
                          Source, EbinDir,
-                         native_final_opts(AppInfo, Source, EbinDir), BaseContext)} ||
+                         native_final_opts(AppInfo, Source, EbinDir), BaseContext),
+                     CacheRoot} ||
                     {Source, Closure} <- Closures],
-    NeededFiles = [Source || {Source, Closure, Stamp, _FinalOpts, _Context, Fingerprint}
+    NeededFiles = [Source || {Source, Closure, Stamp, _FinalOpts, _Context,
+                              Fingerprint, _SelectedCacheRoot}
                                   <- SnapshotInfo,
                              not r3lfe_incremental:fresh(
                                  G, Source, CacheRoot, EbinDir, Closure, Stamp,
                                  Fingerprint)],
     SnapshotOpts = [{r3lfe_snapshot, Source, Closure, Stamp,
                      proplists:get_value(Source, PreviousInputs, []), FinalOpts,
-                     SourceContext, Fingerprint} ||
-                    {Source, Closure, Stamp, FinalOpts, SourceContext, Fingerprint}
+                     SourceContext, Fingerprint, SelectedCacheRoot} ||
+                    {Source, Closure, Stamp, FinalOpts, SourceContext, Fingerprint,
+                     SelectedCacheRoot}
                         <- SnapshotInfo],
 
     ?DEBUG("Files needing compilation: ~p", [length(NeededFiles)]),
@@ -206,17 +209,14 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
             end
     end,
 
-    {FinalOpts, FingerprintContext, ExpectedFingerprint} =
+    {FinalOpts, FingerprintContext, ExpectedFingerprint, SelectedCacheRoot} =
         compile_options_for_source(Source, OutDir, AppInfo, Opts),
 
     ?DEBUG("Compiling ~ts with options: ~p", [Source, FinalOpts]),
 
     %% Compile the file
     {Closure, SuccessStamp} = closure_for(Source, AppInfo, Opts),
-    CacheRoot = case AppInfo of
-        undefined -> filename:dirname(OutDir);
-        _ -> rebar_app_info:out_dir(AppInfo)
-    end,
+    CacheRoot = SelectedCacheRoot,
     TrackOpts = #{closure => Closure, cache_root => CacheRoot,
                   success_stamp => SuccessStamp,
                   last_successful_inputs => previous_inputs(Source, AppInfo, Opts),
@@ -237,7 +237,7 @@ compile_tracked(Source, OutMappings, _Dict, Opts) ->
 
 closure_for(Source, undefined, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs, _, _, _} -> {Closure, Stamp};
+        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs, _, _, _, _} -> {Closure, Stamp};
         false ->
             AppDir = filename:dirname(filename:dirname(filename:absname(Source))),
             Closure = r3lfe_dependency_scanner:scan_closure(Source, AppDir,
@@ -246,7 +246,7 @@ closure_for(Source, undefined, Opts) ->
     end;
 closure_for(Source, AppInfo, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs, _, _, _} -> {Closure, Stamp};
+        {r3lfe_snapshot, Source, Closure, Stamp, _PreviousInputs, _, _, _, _} -> {Closure, Stamp};
         false ->
             Closure = closure_for_app(Source, AppInfo),
             {Closure, snapshot_stamp(maps:get(snapshot, Closure))}
@@ -254,15 +254,15 @@ closure_for(Source, AppInfo, Opts) ->
 
 previous_inputs(Source, _AppInfo, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
-        {r3lfe_snapshot, Source, _Closure, _Stamp, Inputs, _, _, _} -> Inputs;
+        {r3lfe_snapshot, Source, _Closure, _Stamp, Inputs, _, _, _, _} -> Inputs;
         false -> []
     end.
 
 compile_options_for_source(Source, OutDir, AppInfo, Opts) ->
     case lists:keyfind(Source, 2, Opts) of
         {r3lfe_snapshot, Source, _Closure, _Stamp, _PreviousInputs,
-         FinalOpts, Context, Fingerprint} ->
-            {FinalOpts, Context, Fingerprint};
+         FinalOpts, Context, Fingerprint, CacheRoot} ->
+            {FinalOpts, Context, Fingerprint, CacheRoot};
         false ->
             FinalOpts = case AppInfo of
                 undefined ->
@@ -282,7 +282,11 @@ compile_options_for_source(Source, OutDir, AppInfo, Opts) ->
             end,
             Fingerprint = r3lfe_incremental:options_fingerprint(
                 Source, OutDir, FinalOpts, Context),
-            {FinalOpts, Context, Fingerprint}
+            CacheRoot = case AppInfo of
+                undefined -> filename:dirname(OutDir);
+                _ -> rebar_app_info:out_dir(AppInfo)
+            end,
+            {FinalOpts, Context, Fingerprint, CacheRoot}
     end.
 
 native_final_opts(AppInfo, _Source, _OutDir) ->

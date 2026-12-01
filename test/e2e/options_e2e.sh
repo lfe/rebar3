@@ -3,25 +3,29 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOURCE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
-OUTER_RUN_ROOT="${CI_PIN_RUN_ROOT:?}"
 BRANCH="$(git -C "$SOURCE_DIR" branch --show-current)"
 SHA="$(git -C "$SOURCE_DIR" rev-parse --verify HEAD^{commit})"
 [ -z "$(git -C "$SOURCE_DIR" status --porcelain=v1 --untracked-files=all)" ]
-REBAR3="${CI_PIN_REAL_REBAR3:?}"
-ESCRIPT="${CI_PIN_REAL_ESCRIPT:?}"
-ERL="${CI_PIN_REAL_ERL:?}"
+resolve_executable() {
+    local input="$1" found
+    [[ "$input" = /* ]] && [ -x "$input" ] || { echo "expected executable absolute path: $input" >&2; exit 1; }
+    found="$input"
+    printf '%s/%s\n' "$(cd "$(dirname "$found")" && pwd -P)" "$(basename "$found")"
+}
+REBAR3="$(resolve_executable "${CI_PIN_REAL_REBAR3:?}")"
+ESCRIPT="$(resolve_executable "${CI_PIN_REAL_ESCRIPT:?}")"
+ERL="$(resolve_executable "${CI_PIN_REAL_ERL:?}")"
+REAL_PATH="$(dirname "$REBAR3"):$(dirname "$ESCRIPT"):$(dirname "$ERL"):/usr/bin:/bin"
 TMP_PARENT="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
 ROOT="$(mktemp -d "$TMP_PARENT/rebar3-lfe-options-e2e.XXXXXXXX")"
 ROOT="$(cd "$ROOT" && pwd -P)"
 OWNER=codex-cc
 printf 'owner=%s\npurpose=ci-pin-launch-v1\n' "$OWNER" > "$ROOT/OWNER"
-mkdir -p "$ROOT/home" "$ROOT/tmp" "$ROOT/global-config" "$ROOT/cache" "$ROOT/logs" "$ROOT/bin"
-for tool in rebar3 escript erl; do cp "$OUTER_RUN_ROOT/bin/$tool" "$ROOT/bin/$tool"; chmod +x "$ROOT/bin/$tool"; done
-for tool in rebar3 escript erl; do
-    [ "$(shasum -a 256 "$ROOT/bin/$tool" | awk '{print $1}')" = "4cb8fa60a50496cebd9d8ad4688a12a05ac9ab861465f38ce60a9210f2d08d1e" ]
-done
+mkdir -p "$ROOT/home" "$ROOT/tmp" "$ROOT/global-config" "$ROOT/cache/crash" "$ROOT/logs"
 MANIFEST="$ROOT/source-stage.tsv"; : > "$MANIFEST"
 LAUNCH="$SCRIPT_DIR/ci_pin_launch.sh"
+LAUNCH_SHA="$(shasum -a 256 "$LAUNCH" | awk '{print $1}')"
+[ "$LAUNCH_SHA" = "067eef072fca4237d0d7bc422b545a21f53292e6496ca0a639752a1ad0a9021a" ]
 export CI_PIN_LAUNCHER="$LAUNCH" CI_PIN_RUN_ROOT="$ROOT" CI_PIN_OWNER="$OWNER"
 export CI_PIN_SOURCE="$SOURCE_DIR" CI_PIN_BRANCH="$BRANCH" CI_PIN_SHA="$SHA"
 export CI_PIN_MANIFEST="$MANIFEST" CI_PIN_REAL_REBAR3="$REBAR3" CI_PIN_REAL_ESCRIPT="$ESCRIPT" CI_PIN_REAL_ERL="$ERL"
@@ -34,32 +38,42 @@ run_rebar() {
     [ "$(git -C "$SOURCE_DIR" rev-parse --verify HEAD^{commit})" = "$SHA" ]
     [ -z "$(git -C "$SOURCE_DIR" status --porcelain=v1 --untracked-files=all)" ]
     new_log "$label"
-    CI_PIN_STREAM_OUTPUT=1 bash "$LAUNCH" "$ROOT" "$OWNER" "$SOURCE_DIR" "$BRANCH" "$SHA" "$MANIFEST" "$cwd" "$label" -- "$REBAR3" "$@" > "$LOG" 2>&1 || status=$?
+    env PATH="$REAL_PATH" HOME="$ROOT/home" TMPDIR="$ROOT/tmp" \
+        REBAR_GLOBAL_CONFIG_DIR="$ROOT/global-config" REBAR_CACHE_DIR="$ROOT/cache" \
+        ERL_CRASH_DUMP="$ROOT/cache/crash/erl_crash.dump" \
+        ERL_FLAGS= AFLAGS= ZFLAGS= LIBS= ESCRIPT_EMULATOR= REBAR_PROFILE= \
+        CI_PIN_STREAM_OUTPUT=1 /bin/bash "$LAUNCH" "$ROOT" "$OWNER" "$SOURCE_DIR" "$BRANCH" "$SHA" "$MANIFEST" "$cwd" "$label" -- "$REBAR3" "$@" > "$LOG" 2>&1 || status=$?
     echo "exit=$status" >> "$LOG"
     [ "$status" -eq 0 ] || { cat "$LOG" >&2; return "$status"; }
     COMPILE_LOG="$LOG"; printf 'PASS %s %s\n' "$label" "$LOG"
 }
 run_escript() {
     local cwd="$1" label="$2" status=0; shift 2; new_log "$label"
-    CI_PIN_STREAM_OUTPUT=1 bash "$LAUNCH" "$ROOT" "$OWNER" "$SOURCE_DIR" "$BRANCH" "$SHA" "$MANIFEST" "$cwd" "$label" -- "$ESCRIPT" "$@" > "$LOG" 2>&1 || status=$?
+    case "$cwd" in "$ROOT"|"$ROOT"/*) ;; *) echo "escript cwd outside owned root" >&2; return 1 ;; esac
+    env PATH="$REAL_PATH" HOME="$ROOT/home" TMPDIR="$ROOT/tmp" \
+        REBAR_GLOBAL_CONFIG_DIR="$ROOT/global-config" REBAR_CACHE_DIR="$ROOT/cache" \
+        ERL_CRASH_DUMP="$ROOT/cache/crash/erl_crash.dump" \
+        ERL_FLAGS= AFLAGS= ZFLAGS= LIBS= ESCRIPT_EMULATOR= REBAR_PROFILE= \
+        CI_PIN_STREAM_OUTPUT=1 /bin/bash "$LAUNCH" "$ROOT" "$OWNER" "$SOURCE_DIR" "$BRANCH" "$SHA" "$MANIFEST" "$cwd" "$label" -- "$ESCRIPT" "$@" > "$LOG" 2>&1 || status=$?
     echo "exit=$status" >> "$LOG"
     [ "$status" -eq 0 ] || { cat "$LOG" >&2; return "$status"; }
 }
 
 mkdir -p "$ROOT/candidate"
 git clone --bare --no-hardlinks "$SOURCE_DIR" "$ROOT/candidate/rebar3_lfe.git" > "$ROOT/logs/git.log" 2>&1
+[ "$(git --git-dir="$ROOT/candidate/rebar3_lfe.git" rev-parse --verify HEAD^{commit})" = "$SHA" ]
 git clone --no-hardlinks "$ROOT/candidate/rebar3_lfe.git" "$ROOT/candidate-build" >> "$ROOT/logs/git.log" 2>&1
 git -C "$ROOT/candidate-build" checkout --detach "$SHA" >> "$ROOT/logs/git.log" 2>&1
 PLUGIN="$ROOT/candidate-build"
+[ "$(git -C "$PLUGIN" rev-parse --verify HEAD^{commit})" = "$SHA" ]
 for d in include priv; do
     if [ ! -d "$PLUGIN/$d" ]; then [ ! -e "$PLUGIN/$d" ] && [ ! -L "$PLUGIN/$d" ]; mkdir "$PLUGIN/$d"; fi
 done
 [ -z "$(git -C "$PLUGIN" status --porcelain=v1 --untracked-files=all)" ]
-if [ -n "${CI_PIN_HEX_CACHE_SEED:-}" ]; then
-    SEED="$(cd "$CI_PIN_HEX_CACHE_SEED" && pwd -P)"; [ -d "$SEED/hex" ] && SEED="$SEED/hex"
-    mkdir -p "$ROOT/cache/hex"; cp -RL "$SEED/." "$ROOT/cache/hex/"
-    find "$ROOT/cache/hex" -type f \( -name 'rebar3_lfe-*.tar' -o -name 'rebar3_lfe-*.etag' \) -delete
-fi
+: "${CI_PIN_HEX_CACHE_SEED:?ordinary third-party Hex cache seed is required}"
+SEED="$(cd "$CI_PIN_HEX_CACHE_SEED" && pwd -P)"; [ -d "$SEED/hex" ] && SEED="$SEED/hex"
+mkdir -p "$ROOT/cache/hex"; cp -RL "$SEED/." "$ROOT/cache/hex/"
+find "$ROOT/cache/hex" -type f \( -name 'rebar3_lfe-*.tar' -o -name 'rebar3_lfe-*.etag' \) -delete
 run_rebar "$PLUGIN" candidate-compile compile
 PLUGIN_EBIN="$PLUGIN/_build/default/lib/rebar3_lfe/ebin"
 [ -f "$PLUGIN_EBIN/r3lfe_incremental.beam" ]
@@ -79,16 +93,22 @@ CONFIG
 {application, options_probe, [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
 APP
     cat > "$dir/src/main.lfe" <<'LFE'
-(defmodule main (export (value 0)))
-(defun value () 42)
+(defmodule main (export (value 0))
+  (include-file "stable.lfe")
+  (defun value () (stable-option-witness)))
 LFE
+    cat > "$dir/include/stable.lfe" <<'HEADER'
+(defmacro stable-option-witness () 42)
+(defmacro child-option-witness () 7)
+HEADER
     cat > "$dir/src/local.lfe" <<'LFE'
 (defmacro local-helper () 'ok)
 LFE
     if [ "$kind" = mixed ]; then
         cat > "$dir/src/nested/child.lfe" <<'LFE'
-(defmodule nested.child (export (value 0)))
-(defun value () 7)
+(defmodule nested.child (export (value 0))
+  (include-file "stable.lfe")
+  (defun value () (child-option-witness)))
 LFE
     fi
 }
@@ -102,7 +122,7 @@ Path(sys.argv[2]).write_text(json.dumps([(str(p.relative_to(r)),hashlib.sha256(p
 PY
 }
 assert_inputs() { input_snapshot "$1" "$ROOT/current.json"; cmp -s "$2" "$ROOT/current.json"; }
-beam_path() { find "$1/_build" -type f -path '*/lib/options_probe/ebin/main.beam' -print -quit; }
+beam_path() { find "$1/_build" -type f -path "*/lib/options_probe/ebin/$2.beam" -print -quit; }
 beam_state() { python3 - "$1" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
@@ -112,25 +132,50 @@ PY
 debug_oracle() {
     cat > "$ROOT/debug.escript" <<'ESCRIPT'
 #!/usr/bin/env escript
-main([Beam, Wanted]) ->
-    Actual = case beam_lib:chunks(Beam,[debug_info]) of
-        {ok,{_,[{debug_info,{debug_info_v1,_,_}}]}} -> yes;
-        {error,beam_lib,{missing_chunk,_,_}} -> no
+main([Beam, ModuleText, Wanted]) ->
+    Module = list_to_atom(ModuleText),
+    {ok, {Module, Chunks}} = beam_lib:chunks(Beam, [debug_info, compile_info]),
+    {debug_info_v1, Backend, Opaque} = proplists:get_value(debug_info, Chunks),
+    Abstract = Backend:debug_info(erlang_v1, Module, Opaque, []),
+    {ok, {Module, [{compile_info, Info}]}} = beam_lib:chunks(Beam, [compile_info]),
+    Options = proplists:get_value(options, Info),
+    [Flag] = [Opt || Opt <- Options, Opt =:= debug_info orelse Opt =:= no_debug_info],
+    case Wanted of
+        "yes" -> debug_info = Flag, {ok, Forms} = Abstract, true = Forms =/= [];
+        "no" -> no_debug_info = Flag, {error, missing} = Abstract
     end,
-    true = (atom_to_list(Actual) =:= Wanted), io:format("debug_info=~p~n",[Actual]).
+    io:format("module=~p debug_info=~p flag=~p~n",
+              [Module, Abstract =/= {error, missing}, Flag]).
 ESCRIPT
-    run_escript "$ROOT" "debug-$2" "$ROOT/debug.escript" "$1" "$2"
+    run_escript "$ROOT" "debug-$3" "$ROOT/debug.escript" "$1" "$2" "$3"
+}
+value_oracle() {
+    cat > "$ROOT/value.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([Beam, ModuleText, ExpectedText]) ->
+    Module = list_to_atom(ModuleText),
+    {module, Module} = code:load_abs(filename:rootname(Beam)),
+    Expected = list_to_integer(ExpectedText),
+    Expected = apply(Module, value, []),
+    io:format("module=~p value=~p~n", [Module, Expected]).
+ESCRIPT
+    run_escript "$ROOT" "value-$3" "$ROOT/value.escript" "$1" "$2" "$3"
 }
 runtime_oracle() {
-    local dir="$1" label="$2" proof="$dir/$label-runtime-proof.term" checkout found=0
+    local dir="$1" label="$2" proof checkout found=0
+    proof="$dir/$label-runtime-proof.term"
     local expression
     expression="$(cat <<'LFE'
 (: file write_file (: os getenv "OPTIONS_E2E_PROOF")
    (: erlang term_to_binary
       (list
        (tuple 'rebar3_lfe (: code which 'rebar3_lfe) (: rebar3_lfe module_info 'md5))
+       (tuple 'r3lfe_config (: code which 'r3lfe_config) (: r3lfe_config module_info 'md5))
+       (tuple 'r3lfe_compile_opts (: code which 'r3lfe_compile_opts) (: r3lfe_compile_opts module_info 'md5))
        (tuple 'r3lfe_compiler_mod (: code which 'r3lfe_compiler_mod) (: r3lfe_compiler_mod module_info 'md5))
        (tuple 'r3lfe_prv_compile (: code which 'r3lfe_prv_compile) (: r3lfe_prv_compile module_info 'md5))
+       (tuple 'r3lfe_compile_worker (: code which 'r3lfe_compile_worker) (: r3lfe_compile_worker module_info 'md5))
+       (tuple 'r3lfe_dependency_scanner (: code which 'r3lfe_dependency_scanner) (: r3lfe_dependency_scanner module_info 'md5))
        (tuple 'r3lfe_incremental (: code which 'r3lfe_incremental) (: r3lfe_incremental module_info 'md5)))))
 LFE
 )"
@@ -145,7 +190,7 @@ LFE
 #!/usr/bin/env escript
 main([Proof, Candidate, Checkout, Root]) ->
     {ok, Bytes} = file:read_file(Proof), Loaded = binary_to_term(Bytes, [safe]),
-    [check(M, Loaded, Candidate, Checkout, Root) || M <- [rebar3_lfe,r3lfe_compiler_mod,r3lfe_prv_compile,r3lfe_incremental]],
+    [check(M, Loaded, Candidate, Checkout, Root) || M <- [rebar3_lfe,r3lfe_config,r3lfe_compile_opts,r3lfe_compiler_mod,r3lfe_prv_compile,r3lfe_compile_worker,r3lfe_dependency_scanner,r3lfe_incremental]],
     io:format("runtime modules match exact candidate checkout~n").
 check(M, Loaded, Candidate, Checkout, Root) ->
     {M, Path, Md5} = lists:keyfind(M,1,Loaded),
@@ -158,12 +203,24 @@ ESCRIPT
     run_escript "$dir" "$label-runtime-check" "$ROOT/runtime.escript" "$proof" "$PLUGIN_EBIN" "$checkout" "$ROOT"
 }
 exercise() {
-    local dir="$1" kind="$2" old="$3" new="$4" first="$5" second="$6" name="$7" snap beam before
+    local dir="$1" kind="$2" old="$3" new="$4" first="$5" second="$6" name="$7" snap beam child before child_before
     write_app "$dir" "$kind" "$old"; input_snapshot "$dir" "$dir/inputs.json"; snap="$dir/inputs.json"
+    run_escript "$ROOT" "$name-semantic-pin" "$SCRIPT_DIR/template_config.escript" assert-pin "$dir/rebar.config" "$URL" "$SHA"
     run_rebar "$dir" "$name-cold" compile; grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
     [ "$(count_workers "$COMPILE_LOG")" -gt 0 ]
-    if [ "$kind" = flat ]; then ! grep -Fq 'Compiling src/nested/' "$COMPILE_LOG"; else grep -Fq 'Compiling src/nested/child.lfe' "$COMPILE_LOG"; fi
-    beam="$(beam_path "$dir")"; [ -f "$beam" ]; debug_oracle "$beam" "$first"; assert_inputs "$dir" "$snap"
+    grep -Fq 'Compiling src/local.lfe' "$COMPILE_LOG"
+    if [ "$kind" = flat ]; then
+        [ -z "$(find "$dir/src" -mindepth 2 -type f -name '*.lfe' -print -quit)" ]
+        ! grep -Fq 'Compiling src/nested/' "$COMPILE_LOG"
+    else grep -Fq 'Compiling src/nested/child.lfe' "$COMPILE_LOG"; fi
+    beam="$(beam_path "$dir" main)"; [ -f "$beam" ]; debug_oracle "$beam" main "$first"
+    value_oracle "$beam" main 42
+    runtime_oracle "$dir" "$name"
+    if [ "$kind" = mixed ]; then
+        child="$(beam_path "$dir" nested.child)"; [ -f "$child" ]
+        debug_oracle "$child" nested.child "$first"; value_oracle "$child" nested.child 7
+    fi
+    assert_inputs "$dir" "$snap"
     python3 - "$dir/rebar.config" "$old" "$new" <<'PY'
 from pathlib import Path
 import sys
@@ -172,12 +229,16 @@ assert s.count(a)==1; p.write_text(s.replace(a,b,1))
 PY
     run_rebar "$dir" "$name-change" compile; [ "$(count_workers "$COMPILE_LOG")" -gt 0 ]
     grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+    grep -Fq 'Compiling src/local.lfe' "$COMPILE_LOG"
     if [ "$kind" = mixed ]; then grep -Fq 'Compiling src/nested/child.lfe' "$COMPILE_LOG"; fi
-    debug_oracle "$beam" "$second"; assert_inputs "$dir" "$snap"; before="$(beam_state "$beam")"
+    debug_oracle "$beam" main "$second"; before="$(beam_state "$beam")"
+    if [ "$kind" = mixed ]; then debug_oracle "$child" nested.child "$second"; child_before="$(beam_state "$child")"; fi
+    assert_inputs "$dir" "$snap"
     run_rebar "$dir" "$name-third-noop" compile
     [ "$(count_workers "$COMPILE_LOG")" -eq 0 ]
-    [ "$before" = "$(beam_state "$beam")" ]; assert_inputs "$dir" "$snap"
-    runtime_oracle "$dir" "$name"
+    [ "$before" = "$(beam_state "$beam")" ]
+    if [ "$kind" = mixed ]; then [ "$child_before" = "$(beam_state "$child")" ]; fi
+    assert_inputs "$dir" "$snap"
 }
 
 mkdir -p "$ROOT/consumers"

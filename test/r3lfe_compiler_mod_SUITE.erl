@@ -39,7 +39,8 @@
     escaping_output_rejected_without_touching_foreign_file/1,
     needs_compilation_unknown_native_stamp/1,
     options_fingerprint_order_sensitive/1,
-    version_one_record_not_fresh/1
+    version_one_record_not_fresh/1,
+    selected_cache_root_survives_registry_change/1
 ]).
 
 %%====================================================================
@@ -72,7 +73,8 @@ all() ->
         escaping_output_rejected_without_touching_foreign_file,
         needs_compilation_unknown_native_stamp,
         options_fingerprint_order_sensitive,
-        version_one_record_not_fresh
+        version_one_record_not_fresh,
+        selected_cache_root_survives_registry_change
     ].
 
 init_per_suite(Config) ->
@@ -651,19 +653,104 @@ version_one_record_not_fresh(Config) ->
         Source, OutDir, [], TrackOpts),
     DagLabel = "version-one-migration",
     G1 = rebar_compiler_dag:init(Root, r3lfe_compiler_mod, DagLabel, []),
-    [rebar_compiler_dag:store_artifact(G1, S, T, Meta) || {S, T, Meta} <- Artifacts],
+    try
+        digraph:add_vertex(G1, Source, SuccessStamp),
+        [rebar_compiler_dag:store_artifact(G1, S, T, Meta) || {S, T, Meta} <- Artifacts],
+        ok = rebar_compiler_dag:maybe_store(G1, Root, r3lfe_compiler_mod, DagLabel, [])
+    after
+        _ = rebar_compiler_dag:terminate(G1)
+    end,
     Marker = r3lfe_incremental:marker_path(Root, Source),
     {Source, Marker, CurrentMeta} = lists:keyfind(Marker, 2, Artifacts),
-    V1Meta = maps:remove(fingerprint, CurrentMeta#{version := 1}),
-    ok = rebar_compiler_dag:store_artifact(G1, Source, Marker, V1Meta),
-    ok = rebar_compiler_dag:maybe_store(G1, Root, r3lfe_compiler_mod, DagLabel, []),
-    ok = rebar_compiler_dag:terminate(G1),
 
     G2 = rebar_compiler_dag:init(Root, r3lfe_compiler_mod, DagLabel, []),
-    ?assertEqual([], r3lfe_incremental:recorded_inputs(G2, Source, Root)),
-    ?assertNot(r3lfe_incremental:fresh(
-        G2, Source, Root, OutDir, Closure, SuccessStamp, Fingerprint)),
-    ok = rebar_compiler_dag:terminate(G2),
+    V1Meta = maps:remove(fingerprint, CurrentMeta#{version := 1}),
+    try
+        ?assert(r3lfe_incremental:fresh(
+            G2, Source, Root, OutDir, Closure, SuccessStamp, Fingerprint)),
+        {Marker, {artifact, CurrentGraphMeta}} = digraph:vertex(G2, Marker),
+        ?assertEqual(CurrentMeta, CurrentGraphMeta),
+        _ = rebar_compiler_dag:store_artifact(G2, Source, Marker, V1Meta),
+        ok = rebar_compiler_dag:maybe_store(G2, Root, r3lfe_compiler_mod, DagLabel, [])
+    after
+        _ = rebar_compiler_dag:terminate(G2)
+    end,
+    G3 = rebar_compiler_dag:init(Root, r3lfe_compiler_mod, DagLabel, []),
+    try
+        ?assertEqual([], r3lfe_incremental:recorded_inputs(G3, Source, Root)),
+        ?assertNot(r3lfe_incremental:fresh(
+            G3, Source, Root, OutDir, Closure, SuccessStamp, Fingerprint)),
+        MissingFingerprint = maps:remove(fingerprint, CurrentMeta),
+        _ = rebar_compiler_dag:store_artifact(G3, Source, Marker, MissingFingerprint),
+        ok = rebar_compiler_dag:maybe_store(G3, Root, r3lfe_compiler_mod, DagLabel, [])
+    after
+        _ = rebar_compiler_dag:terminate(G3)
+    end,
+    G4 = rebar_compiler_dag:init(Root, r3lfe_compiler_mod, DagLabel, []),
+    try
+        ?assertNot(r3lfe_incremental:fresh(
+            G4, Source, Root, OutDir, Closure, SuccessStamp, Fingerprint)),
+        {tracked, FreshArtifacts, []} = r3lfe_compile_worker:compile_file_tracked(
+            Source, OutDir, [], TrackOpts),
+        [rebar_compiler_dag:store_artifact(G4, S, T, Meta) ||
+            {S, T, Meta} <- FreshArtifacts],
+        ok = rebar_compiler_dag:maybe_store(
+            G4, Root, r3lfe_compiler_mod, DagLabel, [])
+    after
+        _ = rebar_compiler_dag:terminate(G4)
+    end,
+    G5 = rebar_compiler_dag:init(Root, r3lfe_compiler_mod, DagLabel, []),
+    try
+        ?assert(r3lfe_incremental:fresh(
+            G5, Source, Root, OutDir, Closure, SuccessStamp, Fingerprint))
+    after
+        _ = rebar_compiler_dag:terminate(G5)
+    end,
+    ok.
+
+selected_cache_root_survives_registry_change(Config) ->
+    Root = ?config(test_dir, Config),
+    DirA = filename:join(Root, "selected-a"),
+    DirB = filename:join(Root, "selected-b"),
+    DataA = test_utils:create_test_app(DirA, "same_app"),
+    _DataB = test_utils:create_test_app(DirB, "same_app"),
+    Source = filename:join(maps:get(src_dir, DataA), "selected.lfe"),
+    test_utils:write_file(Source,
+        "(defmodule selected (export (value 0)))\n(defun value () 42)\n"),
+    {ok, AppA0} = rebar_app_info:new(same_app, "0.1.0", DirA),
+    OptsA = rebar_opts:set(rebar_app_info:opts(AppA0), lfe_opts, [debug_info]),
+    AppA = rebar_app_info:opts(AppA0, OptsA),
+    {ok, AppB0} = rebar_app_info:new(same_app, "0.1.0", DirB),
+    OptsB = rebar_opts:set(rebar_app_info:opts(AppB0), lfe_opts, [no_debug_info]),
+    AppB = rebar_app_info:opts(AppB0, OptsB),
+    SelectedCacheRoot = rebar_app_info:out_dir(AppA),
+    OtherCacheRoot = rebar_app_info:out_dir(AppB),
+    OutA = rebar_app_info:ebin_dir(AppA),
+    OutB = rebar_app_info:ebin_dir(AppB),
+    DagLabel = "selected-cache-root",
+    G = rebar_compiler_dag:init(SelectedCacheRoot, r3lfe_compiler_mod, DagLabel, []),
+    try
+        {{[Source], SnapshotOpts}, _} = r3lfe_compiler_mod:needed_files(
+            G, [Source], [{".beam", OutA}], AppA),
+        _ = r3lfe_compiler_mod:context(AppB),
+        {ok, Tracked, []} = r3lfe_compiler_mod:compile_and_track(
+            Source, [{".beam", OutA}], dict:new(), SnapshotOpts),
+        ExpectedMarker = r3lfe_incremental:marker_path(SelectedCacheRoot, Source),
+        OtherMarker = r3lfe_incremental:marker_path(OtherCacheRoot, Source),
+        ?assert(lists:any(fun({_S, T, _M}) -> T =:= ExpectedMarker end, Tracked)),
+        ?assertNot(lists:any(fun({_S, T, _M}) -> T =:= OtherMarker end, Tracked)),
+        ?assert(filelib:is_regular(ExpectedMarker)),
+        ?assertNot(filelib:is_file(OtherMarker)),
+        ?assert(filelib:is_regular(filename:join(OutA, "selected.beam"))),
+        ?assertNot(filelib:is_file(filename:join(OutB, "selected.beam"))),
+        {ok, {selected, Chunks}} = beam_lib:chunks(
+            filename:join(OutA, "selected.beam"), [debug_info]),
+        {debug_info_v1, Backend, Opaque} = proplists:get_value(debug_info, Chunks),
+        {ok, Forms} = Backend:debug_info(erlang_v1, selected, Opaque, []),
+        ?assert(Forms =/= [])
+    after
+        _ = rebar_compiler_dag:terminate(G)
+    end,
     ok.
 
 unicode_source_marker_path(Config) ->

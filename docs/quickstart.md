@@ -211,6 +211,15 @@ plugin uses rebar3's effective application `ebin` directory for compiled
 beams; set profile-specific output through the native rebar3 configuration
 rather than an `lfe_opts` `outdir` example.
 
+Changing an effective compiler option, such as switching between
+`debug_info` and `no_debug_info`, rebuilds the affected LFE sources on the
+next compile command even when their source files have not changed. A later
+compile with the same options and inputs skips those sources. Existing build
+metadata without the current option record causes one rebuild, after which
+normal no-op behavior resumes. Header and source freshness still relies on
+the recorded file timestamps; rewriting a file while preserving its path and
+timestamp is outside that check.
+
 ### First Files
 
 Compile certain files before others:
