@@ -717,10 +717,14 @@ selected_cache_root_survives_registry_change(Config) ->
     Source = filename:join(maps:get(src_dir, DataA), "selected.lfe"),
     test_utils:write_file(Source,
         "(defmodule selected (export (value 0)))\n(defun value () 42)\n"),
-    {ok, AppA0} = rebar_app_info:new(same_app, "0.1.0", DirA),
+    {ok, AppAInit} = rebar_app_info:new(same_app, "0.1.0", DirA),
+    AppA0 = rebar_app_info:out_dir(
+        AppAInit, filename:join([Root, "native-cache-a", "same_app"])),
     OptsA = rebar_opts:set(rebar_app_info:opts(AppA0), lfe_opts, [debug_info]),
     AppA = rebar_app_info:opts(AppA0, OptsA),
-    {ok, AppB0} = rebar_app_info:new(same_app, "0.1.0", DirB),
+    {ok, AppBInit} = rebar_app_info:new(same_app, "0.1.0", DirB),
+    AppB0 = rebar_app_info:out_dir(
+        AppBInit, filename:join([Root, "native-cache-b", "same_app"])),
     OptsB = rebar_opts:set(rebar_app_info:opts(AppB0), lfe_opts, [no_debug_info]),
     AppB = rebar_app_info:opts(AppB0, OptsB),
     SelectedCacheRoot = rebar_app_info:out_dir(AppA),
@@ -730,9 +734,12 @@ selected_cache_root_survives_registry_change(Config) ->
     DagLabel = "selected-cache-root",
     G = rebar_compiler_dag:init(SelectedCacheRoot, r3lfe_compiler_mod, DagLabel, []),
     try
-        {{[Source], SnapshotOpts}, _} = r3lfe_compiler_mod:needed_files(
+        {{[], [Source]}, SnapshotOpts} = r3lfe_compiler_mod:needed_files(
             G, [Source], [{".beam", OutA}], AppA),
         _ = r3lfe_compiler_mod:context(AppB),
+        ?assertEqual(OtherCacheRoot,
+            rebar_app_info:out_dir(
+                persistent_term:get({r3lfe_app_info, <<"same_app">>}))),
         {ok, Tracked, []} = r3lfe_compiler_mod:compile_and_track(
             Source, [{".beam", OutA}], dict:new(), SnapshotOpts),
         ExpectedMarker = r3lfe_incremental:marker_path(SelectedCacheRoot, Source),

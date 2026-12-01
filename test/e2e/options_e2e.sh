@@ -47,6 +47,22 @@ run_rebar() {
     [ "$status" -eq 0 ] || { cat "$LOG" >&2; return "$status"; }
     COMPILE_LOG="$LOG"; printf 'PASS %s %s\n' "$label" "$LOG"
 }
+run_rebar_expected_failure() {
+    local cwd="$1" label="$2" status=0; shift 2
+    case "$cwd" in "$ROOT"|"$ROOT"/*) ;; *) return 1 ;; esac
+    [ "$(cd "$cwd" && pwd -P)" = "$cwd" ]
+    [ "$(git -C "$SOURCE_DIR" rev-parse --verify HEAD^{commit})" = "$SHA" ]
+    [ -z "$(git -C "$SOURCE_DIR" status --porcelain=v1 --untracked-files=all)" ]
+    new_log "$label"
+    env PATH="$REAL_PATH" HOME="$ROOT/home" TMPDIR="$ROOT/tmp" \
+        REBAR_GLOBAL_CONFIG_DIR="$ROOT/global-config" REBAR_CACHE_DIR="$ROOT/cache" \
+        ERL_CRASH_DUMP="$ROOT/cache/crash/erl_crash.dump" \
+        ERL_FLAGS= AFLAGS= ZFLAGS= LIBS= ESCRIPT_EMULATOR= REBAR_PROFILE= \
+        CI_PIN_STREAM_OUTPUT=1 /bin/bash "$LAUNCH" "$ROOT" "$OWNER" "$SOURCE_DIR" "$BRANCH" "$SHA" "$MANIFEST" "$cwd" "$label" -- "$REBAR3" "$@" > "$LOG" 2>&1 || status=$?
+    echo "exit=$status" >> "$LOG"
+    [ "$status" -ne 0 ] || { echo "expected $label to fail" >&2; return 1; }
+    COMPILE_LOG="$LOG"; printf 'EXPECTED-FAIL %s exit=%s %s\n' "$label" "$status" "$LOG"
+}
 run_escript() {
     local cwd="$1" label="$2" status=0; shift 2; new_log "$label"
     case "$cwd" in "$ROOT"|"$ROOT"/*) ;; *) echo "escript cwd outside owned root" >&2; return 1 ;; esac
@@ -246,4 +262,167 @@ for kind in flat mixed; do
     exercise "$ROOT/consumers/$kind-forward" "$kind" debug_info no_debug_info yes no "$kind-forward"
     exercise "$ROOT/consumers/$kind-reverse" "$kind" no_debug_info debug_info no yes "$kind-reverse"
 done
-printf 'PASS option-only debug-info invalidation flat/mixed\nPIN %s\nROOT %s\n' "$SHA" "$ROOT"
+
+write_option_app() {
+    local dir="$1" options="$2" hooks="${3:-yes}"
+    mkdir -p "$dir/src" "$dir/include" "$dir/priv"
+    cat > "$dir/rebar.config" <<CONFIG
+{plugins, [{rebar3_lfe, {git, "$URL", {ref, "$SHA"}}}]}.
+{deps, [{lfe, "2.2.2"}]}.
+CONFIG
+    if [ "$hooks" = yes ]; then
+        printf '%s\n' '{provider_hooks, [{pre, [{compile, {lfe, compile}}]}]}.' >> "$dir/rebar.config"
+    fi
+    printf '{lfe_opts, %s}.\n' "$options" >> "$dir/rebar.config"
+    cat > "$dir/src/options_probe.app.src" <<'APP'
+{application, options_probe, [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
+APP
+    cat > "$dir/src/main.lfe" <<'LFE'
+(defmodule main (export (value 0)))
+(include-file "selected.lfe")
+(defun value () (selected-value))
+LFE
+}
+compile_info_has() {
+    local beam="$1" option="$2" expected="$3"
+    cat > "$ROOT/compile-info.escript" <<'ESCRIPT'
+#!/usr/bin/env escript
+main([Beam, Option, Expected]) ->
+    {ok, {main, [{compile_info, Info}]}} = beam_lib:chunks(Beam, [compile_info]),
+    Options = proplists:get_value(options, Info),
+    case {Option, Expected} of
+        {"debug_info", "present"} -> true = lists:member(debug_info, Options);
+        {"debug_info", "absent"} -> false = lists:member(debug_info, Options);
+        {"macro", "1"} -> true = lists:member({d, 'S03_OPTION_MARKER', 1}, Options);
+        {"macro", "2"} -> true = lists:member({d, 'S03_OPTION_MARKER', 2}, Options)
+    end,
+    io:format("compile_info option ~s ~s~n", [Option, Expected]).
+ESCRIPT
+    run_escript "$ROOT" "compile-info-$2-$3" "$ROOT/compile-info.escript" "$beam" "$option" "$expected"
+}
+
+# Registered native compilation must observe effective options without the LFE hook.
+NO_HOOK="$ROOT/consumers/native-no-hook"
+write_option_app "$NO_HOOK" '[]' no
+mkdir -p "$NO_HOOK/z" "$NO_HOOK/a"
+printf '%s\n' "(defmacro selected-value () 901)" > "$NO_HOOK/z/selected.lfe"
+printf '%s\n' "(defmacro selected-value () 102)" > "$NO_HOOK/a/selected.lfe"
+python3 - "$NO_HOOK/rebar.config" "$NO_HOOK/z" "$NO_HOOK/a" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); s=p.read_text(); s=s.replace('{lfe_opts, []}.\n','',1); s += '{lfe_opts, [{i, "'+sys.argv[2]+'"}, {i, "'+sys.argv[3]+'"}, debug_info]}.\n'; p.write_text(s)
+PY
+run_rebar "$NO_HOOK" no-hook-cold compile
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+NO_HOOK_BEAM="$(beam_path "$NO_HOOK" main)"; [ -f "$NO_HOOK_BEAM"]
+value_oracle "$NO_HOOK_BEAM" main 901
+compile_info_has "$NO_HOOK_BEAM" debug_info present
+python3 - "$NO_HOOK/rebar.config" "$NO_HOOK/z" "$NO_HOOK/a" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); s=p.read_text(); old='{i, "'+sys.argv[2]+'"}, {i, "'+sys.argv[3]+'"}'; new='{i, "'+sys.argv[3]+'"}, {i, "'+sys.argv[2]+'"}'; assert s.count(old)==1; p.write_text(s.replace(old,new,1))
+PY
+run_rebar "$NO_HOOK" no-hook-ordered-include-change compile
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+value_oracle "$NO_HOOK_BEAM" main 102
+python3 - "$NO_HOOK/rebar.config" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); s=p.read_text(); old='debug_info]}.'; new="{d, 'S03_OPTION_MARKER', 1}, debug_info]}."; assert s.count(old)==1; p.write_text(s.replace(old,new,1))
+PY
+run_rebar "$NO_HOOK" no-hook-macro-one compile
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+compile_info_has "$NO_HOOK_BEAM" macro 1
+python3 - "$NO_HOOK/rebar.config" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); s=p.read_text(); old="{d, 'S03_OPTION_MARKER', 1}"; assert s.count(old)==1; p.write_text(s.replace(old,"{d, 'S03_OPTION_MARKER', 2}",1))
+PY
+run_rebar "$NO_HOOK" no-hook-macro-two compile
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+compile_info_has "$NO_HOOK_BEAM" macro 2
+before="$(beam_state "$NO_HOOK_BEAM")"
+run_rebar "$NO_HOOK" no-hook-macro-noop compile
+[ "$(count_workers "$COMPILE_LOG")" -eq 0 ] && [ "$before" = "$(beam_state "$NO_HOOK_BEAM")" ]
+printf 'PASS native no-hook ordered include and d option invalidation\n'
+
+# Profile-selected options retain their distinct native output namespaces.
+PROFILE="$ROOT/consumers/profile-default-test-default"
+write_option_app "$PROFILE" '[no_debug_info]'
+cat >> "$PROFILE/rebar.config" <<'CONFIG'
+{base_dir, "build-alt"}.
+{profiles, [{test, [{lfe_opts, [debug_info]}]}]}.
+CONFIG
+run_rebar "$PROFILE" profile-test-cold as test compile
+TEST_BEAM="$PROFILE/build-alt/test/lib/options_probe/ebin/main.beam"; [ -f "$TEST_BEAM"]
+debug_oracle "$TEST_BEAM" main yes
+run_rebar "$PROFILE" profile-default-cold compile
+DEFAULT_BEAM="$PROFILE/build-alt/default/lib/options_probe/ebin/main.beam"; [ -f "$DEFAULT_BEAM"]
+debug_oracle "$DEFAULT_BEAM" main no
+NATIVE_META="$PROFILE/build-alt/default/lib/options_probe/.rebar3/r3lfe_compiler_mod/source.dag"
+[ -f "$NATIVE_META" ]
+rm -- "$NATIVE_META"
+run_rebar "$PROFILE" missing-native-metadata-rebuild compile
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+debug_oracle "$DEFAULT_BEAM" main no
+test_before="$(beam_state "$TEST_BEAM")"; default_before="$(beam_state "$DEFAULT_BEAM")"
+run_rebar "$PROFILE" profile-test-return as test compile
+[ "$(count_workers "$COMPILE_LOG")" -eq 0 ]
+[ "$test_before" = "$(beam_state "$TEST_BEAM")" ] && [ "$default_before" = "$(beam_state "$DEFAULT_BEAM")" ]
+printf 'PASS default/test/default profiles, alternate base_dir, and missing native metadata recovery\n'
+
+# Evaluated rebar.config.script changes are captured even when source bytes do not move.
+SCRIPT_APP="$ROOT/consumers/evaluated-config-script"
+write_option_app "$SCRIPT_APP" '[]'
+python3 - "$SCRIPT_APP/rebar.config" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); s=p.read_text(); s=s.replace('{lfe_opts, []}.\n','',1); p.write_text(s)
+PY
+printf '%s\n' 'debug' > "$SCRIPT_APP/option.flag"
+cat > "$SCRIPT_APP/rebar.config.script" <<'CONFIG_SCRIPT'
+CONFIG = case file:read_file("option.flag") of
+    {ok, <<"debug">>} -> [{lfe_opts, [debug_info]}];
+    _ -> [{lfe_opts, [no_debug_info]}]
+end.
+CONFIG_SCRIPT
+run_rebar "$SCRIPT_APP" evaluated-config-debug compile
+SCRIPT_BEAM="$(beam_path "$SCRIPT_APP" main)"; [ -f "$SCRIPT_BEAM"]
+debug_oracle "$SCRIPT_BEAM" main yes
+printf '%s\n' 'no-debug' > "$SCRIPT_APP/option.flag"
+run_rebar "$SCRIPT_APP" evaluated-config-no-debug compile
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+debug_oracle "$SCRIPT_BEAM" main no
+printf 'PASS evaluated config script option change invalidates actual beam\n'
+
+# A failed transform reaches the actual worker twice, preserves the old beam, and publishes no success.
+TRANSFORM="$ROOT/consumers/failed-transform"
+write_option_app "$TRANSFORM" '[debug_info]'
+run_rebar "$TRANSFORM" transform-baseline compile
+TRANSFORM_BEAM="$(beam_path "$TRANSFORM" main)"; [ -f "$TRANSFORM_BEAM"]
+transform_before="$(beam_state "$TRANSFORM_BEAM")"
+python3 - "$TRANSFORM/rebar.config" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); s=p.read_text(); old='{lfe_opts, [debug_info]}.'; new='{lfe_opts, [{parse_transform, s03_missing_transform}]}.'; assert s.count(old)==1; p.write_text(s.replace(old,new,1))
+PY
+for attempt in first second; do
+    run_rebar_expected_failure "$TRANSFORM" "transform-missing-$attempt" compile
+    grep -Fq 's03_missing_transform' "$COMPILE_LOG"
+    grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+    [ "$(beam_state "$TRANSFORM_BEAM")" = "$transform_before" ]
+done
+python3 - "$TRANSFORM/rebar.config" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); s=p.read_text(); old='{lfe_opts, [{parse_transform, s03_missing_transform}]}.'; new='{lfe_opts, [debug_info]}.'; assert s.count(old)==1; p.write_text(s.replace(old,new,1))
+PY
+run_rebar "$TRANSFORM" transform-fixed compile
+grep -Fq 'Compiling src/main.lfe' "$COMPILE_LOG"
+debug_oracle "$TRANSFORM_BEAM" main yes
+transform_fixed="$(beam_state "$TRANSFORM_BEAM")"
+run_rebar "$TRANSFORM" transform-fixed-noop compile
+[ "$(count_workers "$COMPILE_LOG")" -eq 0 ] && [ "$transform_fixed" = "$(beam_state "$TRANSFORM_BEAM")" ]
+printf 'PASS repeated failed transforms preserve old beam and publish only successful fingerprint\n'
+
+printf 'PASS option invalidation full maintained E2E matrix\nPIN %s\nROOT %s\n' "$SHA" "$ROOT"
