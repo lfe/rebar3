@@ -93,9 +93,9 @@ CONFIG
 {application, options_probe, [{vsn, "0.1.0"}, {applications, [kernel, stdlib, lfe]}]}.
 APP
     cat > "$dir/src/main.lfe" <<'LFE'
-(defmodule main (export (value 0))
-  (include-file "stable.lfe")
-  (defun value () (stable-option-witness)))
+(defmodule main (export (value 0)))
+(include-file "stable.lfe")
+(defun value () (stable-option-witness))
 LFE
     cat > "$dir/include/stable.lfe" <<'HEADER'
 (defmacro stable-option-witness () 42)
@@ -106,9 +106,9 @@ HEADER
 LFE
     if [ "$kind" = mixed ]; then
         cat > "$dir/src/nested/child.lfe" <<'LFE'
-(defmodule nested.child (export (value 0))
-  (include-file "stable.lfe")
-  (defun value () (child-option-witness)))
+(defmodule nested.child (export (value 0)))
+(include-file "stable.lfe")
+(defun value () (child-option-witness))
 LFE
     fi
 }
